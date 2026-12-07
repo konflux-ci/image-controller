@@ -847,6 +847,10 @@ var _ = framework.ImageControllerSuiteDescribe("Image Controller E2E tests", Lab
 			imageRepoURL, err = f.AsKubeAdmin.CommonController.GetImageURLFromIR(imageRepositoryName, testNamespace)
 			Expect(err).ShouldNot(HaveOccurred(), "failed while reading image repo URL from IR: %+v", err)
 
+			// Wait for component test version status to succeed
+			err = f.AsKubeAdmin.CommonController.WaitForComponentVersionOnboardingToSucceed(componentName, testNamespace, testVersionName)
+			Expect(err).ShouldNot(HaveOccurred(), fmt.Sprintf("failed while checking component %q version status to succeeded", componentName))
+
 			containerImage, err := f.AsKubeAdmin.CommonController.GetComponentContainerImage(componentName, testNamespace)
 			Expect(err).ShouldNot(HaveOccurred(), "failed while getting container image from component: %+v", err)
 			Expect(containerImage).To(Equal(imageRepoURL), "container image set in component is incorrect")
