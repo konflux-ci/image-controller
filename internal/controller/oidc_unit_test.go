@@ -21,6 +21,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	irv1alpha1 "github.com/konflux-ci/image-controller/api/konflux/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestFederatedRobotShortNameMatchesPlan(t *testing.T) {
@@ -249,6 +252,134 @@ identities:
 	}
 	if len(subjectsForIssuer(integration, "https://oidc.hub-a.example.com")) != 1 {
 		t.Fatal("loaded file should render the integration-test subject")
+	}
+}
+
+func TestValidateOIDCIdentity(t *testing.T) {
+	valid := OIDCIdentity{
+		Issuer:          "https://oidc.example",
+		SubjectTemplate: "fixed-subject",
+		Audiences:       []string{"quay"},
+	}
+	if err := validateOIDCIdentity(0, valid); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		in   OIDCIdentity
+		want string
+	}{
+		{name: "missing issuer", in: OIDCIdentity{SubjectTemplate: "x", Audiences: []string{"a"}}, want: "issuer is required"},
+		{name: "bad issuer scheme", in: OIDCIdentity{Issuer: "oidc.example", SubjectTemplate: "x", Audiences: []string{"a"}}, want: "http:// or https://"},
+		{name: "missing audiences", in: OIDCIdentity{Issuer: "https://oidc.example", SubjectTemplate: "x"}, want: "audiences are required"},
+		{name: "empty audience", in: OIDCIdentity{Issuer: "https://oidc.example", SubjectTemplate: "x", Audiences: []string{""}}, want: "non-empty string"},
+		{name: "no templates", in: OIDCIdentity{Issuer: "https://oidc.example", Audiences: []string{"a"}}, want: "subjectTemplate or integrationTestSubjectTemplate"},
+		{name: "bad subject template", in: OIDCIdentity{Issuer: "https://oidc.example", SubjectTemplate: "{{.Bad", Audiences: []string{"a"}}, want: "subjectTemplate"},
+		{name: "bad integration template", in: OIDCIdentity{Issuer: "https://oidc.example", IntegrationTestSubjectTemplate: "{{.Bad", Audiences: []string{"a"}}, want: "integrationTestSubjectTemplate"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateOIDCIdentity(0, tc.in)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestFederationEntries(t *testing.T) {
+	got, err := federationEntries([]renderedOIDCSubject{
+		{Issuer: "https://b", Subject: "two", Audiences: []string{"quay"}},
+		{Issuer: "https://a", Subject: "one", Audiences: []string{"quay"}},
+		{Issuer: "https://a", Subject: "one", Audiences: []string{"quay"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Issuer != "https://a" || got[1].Issuer != "https://b" {
+		t.Fatalf("got = %#v", got)
+	}
+
+	_, err = federationEntries([]renderedOIDCSubject{
+		{Issuer: "https://a", Subject: "one", Audiences: []string{"a"}},
+		{Issuer: "https://a", Subject: "one", Audiences: []string{"b"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "conflicting audiences") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadOIDCIdentitiesValidationErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(path, []byte(`
+identities:
+  - issuer: not-a-url
+    subjectTemplate: "x"
+    audiences: ["quay"]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadOIDCIdentities(path)
+	if err == nil || !strings.Contains(err.Error(), "http:// or https://") {
+		t.Fatalf("err = %v", err)
+	}
+
+	badYAML := filepath.Join(t.TempDir(), "parse.yaml")
+	if err := os.WriteFile(badYAML, []byte("identities: ["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadOIDCIdentities(badYAML)
+	if err == nil || !strings.Contains(err.Error(), "parse oidc identities file") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestComponentNameFromImageRepository(t *testing.T) {
+	ir := &irv1alpha1.ImageRepository{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+		ComponentNameLabelName:         "new",
+		ComponentNameLabelNameOldModel: "old",
+	}}}
+	if got := componentNameFromImageRepository(ir, false); got != "new" {
+		t.Fatalf("new group = %s", got)
+	}
+	if got := componentNameFromImageRepository(ir, true); got != "old" {
+		t.Fatalf("old group = %s", got)
+	}
+}
+
+func TestOIDCSettingsNilAndDisableLongLived(t *testing.T) {
+	var nilSettings *OIDCSettings
+	nilSettings.SetIdentities([]OIDCIdentity{{Issuer: "https://x"}})
+	nilSettings.SetDisableLongLivedRobotSecrets(true)
+	if nilSettings.Identities() != nil {
+		t.Fatal("nil settings Identities should be nil")
+	}
+	if nilSettings.DisableLongLivedRobotSecrets() {
+		t.Fatal("nil settings DisableLongLivedRobotSecrets should be false")
+	}
+
+	settings := &OIDCSettings{}
+	settings.SetDisableLongLivedRobotSecrets(true)
+	if !settings.DisableLongLivedRobotSecrets() {
+		t.Fatal("expected disable flag true")
+	}
+	settings.SetDisableLongLivedRobotSecrets(false)
+	if settings.DisableLongLivedRobotSecrets() {
+		t.Fatal("expected disable flag false")
+	}
+
+	r := &ImageRepositoryReconciler{}
+	if r.longLivedRobotSecretsDisabled() {
+		t.Fatal("nil OIDC should report long-lived secrets enabled")
+	}
+	r.OIDC = settings
+	settings.SetDisableLongLivedRobotSecrets(true)
+	if !r.longLivedRobotSecretsDisabled() {
+		t.Fatal("expected longLivedRobotSecretsDisabled true")
+	}
+	if r.oidcIdentities() != nil {
+		t.Fatal("empty settings should yield nil identities")
 	}
 }
 

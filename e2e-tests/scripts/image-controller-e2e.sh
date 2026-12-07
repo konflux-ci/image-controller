@@ -56,12 +56,16 @@ trap post_actions EXIT
 
 load_envs
 
+log "INFO" "Enabling OIDC federation on image-controller"
+/bin/bash /workspace/source/e2e-tests/scripts/enable-oidc-federation.sh
+
 log "INFO" "Running image-controller e2e tests with label filter: image-controller"
 
 cd /workspace/source/e2e-tests
 
 go install github.com/onsi/ginkgo/v2/ginkgo
 
+# image-controller includes oidc-federation specs once identities are mounted.
 timeout "$E2E_TIMEOUT" ginkgo \
     -v \
     --no-color \
