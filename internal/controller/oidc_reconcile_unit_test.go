@@ -25,10 +25,14 @@ import (
 	irv1alpha1 "github.com/konflux-ci/image-controller/api/konflux/v1alpha1"
 	imagerepositoryv1alpha1 "github.com/konflux-ci/image-controller/api/v1alpha1"
 	"github.com/konflux-ci/image-controller/pkg/quay"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestReconcileOIDCFederation(t *testing.T) {
@@ -434,6 +438,55 @@ func TestCleanupFederatedRobots(t *testing.T) {
 			t.Fatal("per-repo push robot should still be deleted when Quay URL is not shared")
 		}
 	})
+
+	t.Run("leaves robots when same-url check fails", func(t *testing.T) {
+		quay.ResetTestQuayClient()
+		var deleted []string
+		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
+			deleted = append(deleted, robotName)
+			return true, nil
+		}
+		ir := newIR("alone")
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ir).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					return fmt.Errorf("same-url list boom")
+				},
+			}).Build()
+		r := oidcTestReconcilerWithClient(nil, cl)
+		r.cleanupFederatedRobots(context.Background(), ir)
+		if len(deleted) != 0 {
+			t.Fatalf("expected no deletes when same-url check fails, deleted=%v", deleted)
+		}
+	})
+
+	t.Run("leaves robots when application check fails", func(t *testing.T) {
+		quay.ResetTestQuayClient()
+		var deleted []string
+		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
+			deleted = append(deleted, robotName)
+			return true, nil
+		}
+		ir := newIR("alone")
+		listCalls := 0
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ir).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					listCalls++
+					// ImageRepositoryForSameUrlExists lists new-group then old-group.
+					// Fail the first List inside otherImageRepositoryForApplication.
+					if listCalls > 2 {
+						return fmt.Errorf("application list boom")
+					}
+					return c.List(ctx, list, opts...)
+				},
+			}).Build()
+		r := oidcTestReconcilerWithClient(nil, cl)
+		r.cleanupFederatedRobots(context.Background(), ir)
+		if len(deleted) != 0 {
+			t.Fatalf("expected no deletes when application check fails, deleted=%v", deleted)
+		}
+	})
 }
 
 func TestOtherImageRepositoryForApplication(t *testing.T) {
@@ -579,6 +632,87 @@ func TestCleanupFederatedRobotsSharedRepository(t *testing.T) {
 	if len(deleted) != 0 {
 		t.Fatalf("shared Quay URL must keep robots, deleted=%v", deleted)
 	}
+}
+
+func TestEnsureSecretLongLivedDisabled(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := irv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	ir := &irv1alpha1.ImageRepository{
+		ObjectMeta: metav1.ObjectMeta{Name: "ir", Namespace: "ns"},
+	}
+	robot := &quay.RobotAccount{Name: "org+robot", Token: "token"}
+	const secretName = "ir-image-push"
+	secretKey := types.NamespacedName{Namespace: ir.Namespace, Name: secretName}
+	imageURL := "quay.io/org/ns/repo"
+
+	t.Run("skips create when disable flag is set", func(t *testing.T) {
+		settings := &OIDCSettings{}
+		settings.SetDisableLongLivedRobotSecrets(true)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ir).Build()
+		r := oidcTestReconcilerWithClient(settings, cl)
+		r.Scheme = scheme
+
+		if err := r.EnsureSecret(context.Background(), ir, secretName, robot, imageURL, true); err != nil {
+			t.Fatal(err)
+		}
+		err := cl.Get(context.Background(), secretKey, &corev1.Secret{})
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("secret should not be created, get err=%v", err)
+		}
+	})
+
+	t.Run("leaves an existing secret in place", func(t *testing.T) {
+		existing := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: ir.Namespace},
+			Type:       corev1.SecretTypeDockerConfigJson,
+			Data: map[string][]byte{
+				corev1.DockerConfigJsonKey: []byte(`{"auths":{"old":{"auth":"old"}}}`),
+			},
+		}
+		settings := &OIDCSettings{}
+		settings.SetDisableLongLivedRobotSecrets(true)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ir, existing).Build()
+		r := oidcTestReconcilerWithClient(settings, cl)
+		r.Scheme = scheme
+
+		if err := r.EnsureSecret(context.Background(), ir, secretName, robot, imageURL, true); err != nil {
+			t.Fatal(err)
+		}
+		got := &corev1.Secret{}
+		if err := cl.Get(context.Background(), secretKey, got); err != nil {
+			t.Fatal(err)
+		}
+		if string(got.Data[corev1.DockerConfigJsonKey]) != string(existing.Data[corev1.DockerConfigJsonKey]) {
+			t.Fatalf("existing secret was modified: %q", got.Data[corev1.DockerConfigJsonKey])
+		}
+	})
+
+	t.Run("creates secret when disable flag is off", func(t *testing.T) {
+		settings := &OIDCSettings{}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ir).Build()
+		r := oidcTestReconcilerWithClient(settings, cl)
+		r.Scheme = scheme
+
+		if err := r.EnsureSecret(context.Background(), ir, secretName, robot, imageURL, true); err != nil {
+			t.Fatal(err)
+		}
+		got := &corev1.Secret{}
+		if err := cl.Get(context.Background(), secretKey, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Type != corev1.SecretTypeDockerConfigJson {
+			t.Fatalf("secret type = %s", got.Type)
+		}
+		if len(got.OwnerReferences) == 0 || got.OwnerReferences[0].Name != ir.Name {
+			t.Fatalf("owner references = %#v", got.OwnerReferences)
+		}
+	})
 }
 
 func oidcTestReconciler(settings *OIDCSettings) *ImageRepositoryReconciler {
