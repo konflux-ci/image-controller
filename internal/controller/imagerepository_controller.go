@@ -95,6 +95,10 @@ type ImageRepositoryReconciler struct {
 	QuayOrganization           string
 	QuayImageDefaultVisibility string
 
+	// OIDC is shared by the old and new API group reconcilers.
+	// Nil means no federation and long-lived secrets stay enabled.
+	OIDC *OIDCSettings
+
 	// IsOldGroup indicates if this reconciler instance is for the old API group
 	// remove after fully migrated to new group
 	IsOldGroup bool
@@ -116,6 +120,7 @@ func (r *ImageRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		QuayHost:                   r.QuayHost,
 		QuayOrganization:           r.QuayOrganization,
 		QuayImageDefaultVisibility: r.QuayImageDefaultVisibility,
+		OIDC:                       r.OIDC,
 		IsOldGroup:                 false,
 	}
 	if err := ctrl.NewControllerManagedBy(mgr).
@@ -134,6 +139,7 @@ func (r *ImageRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		QuayHost:                   r.QuayHost,
 		QuayOrganization:           r.QuayOrganization,
 		QuayImageDefaultVisibility: r.QuayImageDefaultVisibility,
+		OIDC:                       r.OIDC,
 		IsOldGroup:                 true,
 	}
 	if err := ctrl.NewControllerManagedBy(mgr).
@@ -584,15 +590,17 @@ func (r *ImageRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if r.IsOldGroup {
 			componentSaName = getComponentSaName(imageRepository.Labels[ComponentNameLabelNameOldModel])
 		}
-		if err := r.linkSecretToServiceAccount(ctx, componentSaName, pushSecretName, imageRepository.Namespace, false, false); err != nil {
-			log.Error(err, "failed to link push secret to component service account", "SaName", componentSaName, "SecretName", pushSecretName, l.Action, l.ActionUpdate)
-			return ctrl.Result{}, err
-		}
+		if !r.longLivedRobotSecretsDisabled() {
+			if err := r.linkSecretToServiceAccount(ctx, componentSaName, pushSecretName, imageRepository.Namespace, false, false); err != nil {
+				log.Error(err, "failed to link push secret to component service account", "SaName", componentSaName, "SecretName", pushSecretName, l.Action, l.ActionUpdate)
+				return ctrl.Result{}, err
+			}
 
-		// link namespace pull secret to component SA
-		if err := r.linkSecretToServiceAccount(ctx, componentSaName, namespacePullSecretName, imageRepository.Namespace, false, false); err != nil {
-			log.Error(err, "failed to link namespace pull secret to component service account", "SaName", componentSaName, "SecretName", namespacePullSecretName, l.Action, l.ActionUpdate)
-			return ctrl.Result{}, err
+			// link namespace pull secret to component SA
+			if err := r.linkSecretToServiceAccount(ctx, componentSaName, namespacePullSecretName, imageRepository.Namespace, false, false); err != nil {
+				log.Error(err, "failed to link namespace pull secret to component service account", "SaName", componentSaName, "SecretName", namespacePullSecretName, l.Action, l.ActionUpdate)
+				return ctrl.Result{}, err
+			}
 		}
 
 		var updateComponentAnnotation string
@@ -740,6 +748,11 @@ func (r *ImageRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 			return ctrl.Result{}, nil
 		}
+	}
+
+	if err = r.reconcileOIDCFederation(ctx, imageRepository); err != nil {
+		log.Error(err, "failed to reconcile OIDC robot federation")
+		return ctrl.Result{}, err
 	}
 
 	if err = r.HandleNotifications(ctx, imageRepository); err != nil {
@@ -942,6 +955,12 @@ func (r *ImageRepositoryReconciler) ProvisionImageRepository(ctx context.Context
 		return err
 	}
 
+	if err := r.reconcileOIDCFederation(ctx, imageRepository); err != nil {
+		return err
+	}
+	appliedOIDCIssuers := append([]string(nil), imageRepository.Status.Credentials.OIDCIssuers...)
+	oidcMessage := imageRepository.Status.Credentials.OIDCMessage
+
 	var notificationStatus []irv1alpha1.NotificationStatus
 	if notificationStatus, err = r.SetNotifications(ctx, imageRepository); err != nil {
 		return err
@@ -956,6 +975,8 @@ func (r *ImageRepositoryReconciler) ProvisionImageRepository(ctx context.Context
 	status.Credentials.PushSecretName = pushCredentialsInfo.SecretName
 	status.Credentials.PullRobotAccountName = pullCredentialsInfo.RobotAccountName
 	status.Credentials.PullSecretName = pullCredentialsInfo.SecretName
+	status.Credentials.OIDCIssuers = appliedOIDCIssuers
+	status.Credentials.OIDCMessage = oidcMessage
 	status.Notifications = notificationStatus
 
 	if imageRepository.Annotations == nil {
@@ -1199,6 +1220,8 @@ func (r *ImageRepositoryReconciler) RegenerateNamespaceRobotAccessToken(ctx cont
 func (r *ImageRepositoryReconciler) CleanupImageRepository(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, removeRepository bool) {
 	log := ctrllog.FromContext(ctx).WithName("RepositoryCleanup")
 
+	r.cleanupFederatedRobots(ctx, imageRepository)
+
 	robotAccountName := imageRepository.Status.Credentials.PushRobotAccountName
 	if robotAccountName != "" {
 		isRobotAccountDeleted, err := r.QuayClient.DeleteRobotAccount(r.QuayOrganization, robotAccountName)
@@ -1289,6 +1312,12 @@ func (r *ImageRepositoryReconciler) ChangeImageRepositoryVisibility(ctx context.
 
 func (r *ImageRepositoryReconciler) EnsureSecret(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, secretName string, robotAccount *quay.RobotAccount, imageURL string, setOwnership bool) error {
 	log := ctrllog.FromContext(ctx).WithValues("SecretName", secretName)
+	if r.longLivedRobotSecretsDisabled() {
+		// Leave an existing secret in place. Quay still stores the robot token
+		// returned by create; deleting that token is out of scope.
+		log.Info("skipping long-lived robot secret because --disable-long-lived-robot-secrets is set")
+		return nil
+	}
 
 	secret := &corev1.Secret{}
 	secretKey := types.NamespacedName{Namespace: imageRepository.Namespace, Name: secretName}
