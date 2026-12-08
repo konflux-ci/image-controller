@@ -6,7 +6,7 @@ require (
 	github.com/devfile/library/v2 v2.2.1-0.20230418160146-e75481b7eebd
 	github.com/konflux-ci/application-api v0.0.0-20261203143105-e55fcb8b5b78
 	github.com/konflux-ci/build-service/e2e-tests v0.0.0-20261204111536-d083e76ccf36
-  github.com/konflux-ci/e2e-tests v0.0.0-20261203064427-2df1e421ed21
+	github.com/konflux-ci/e2e-tests v0.0.0-20261203064427-2df1e421ed21
 	github.com/onsi/ginkgo/v2 v2.28.3
 	github.com/onsi/gomega v1.40.0
 	github.com/tektoncd/pipeline v1.10.2
