@@ -7,8 +7,8 @@ require (
 	github.com/konflux-ci/application-api v0.0.0-20260927062134-a189c1676a85
 	github.com/konflux-ci/build-service/e2e-tests v0.0.0-20261204111536-d083e76ccf36
 	github.com/konflux-ci/e2e-tests v0.0.0-20261008173851-02aa7d0c3700
-	github.com/onsi/ginkgo/v2 v2.28.0
-	github.com/onsi/gomega v1.39.1
+	github.com/onsi/ginkgo/v2 v2.28.3
+	github.com/onsi/gomega v1.40.0
 	github.com/tektoncd/pipeline v1.10.2
 	k8s.io/api v0.35.2
 	k8s.io/apimachinery v0.35.2
@@ -131,7 +131,7 @@ require (
 	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/tektoncd/cli v0.44.1 // indirect
 	github.com/vbatts/tar-split v0.12.2 // indirect
-	github.com/vmware-tanzu/velero v1.17.2 // indirect
+	github.com/vmware-tanzu/velero v1.18.1 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	github.com/xanzy/go-gitlab v0.114.0 // indirect
 	github.com/xanzy/ssh-agent v0.3.3 // indirect
