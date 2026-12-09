@@ -251,7 +251,7 @@ func (r *ImageRepositoryReconciler) VerifyAndFixSecretsLinking(ctx context.Conte
 
 	pushSecretName := imageRepository.Status.Credentials.PushSecretName
 
-	if isComponentLinked(imageRepository, r.IsOldGroup) {
+	if isComponentLinked(imageRepository, r.IsOldGroup) && !r.longLivedRobotSecretsDisabled() {
 		// link secret to component service account if isn't linked already
 		if err := r.linkSecretToServiceAccount(ctx, componentSaName, pushSecretName, imageRepository.Namespace, false, false); err != nil {
 			log.Error(err, "failed to link secret to component service account", "saName", componentSaName, "SecretName", pushSecretName, l.Action, l.ActionUpdate)

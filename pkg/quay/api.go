@@ -92,3 +92,18 @@ type NotificationConfig struct {
 
 type NotificationEventConfig struct {
 }
+
+// RobotFederationConfig is one exact OIDC subject trusted by a robot.
+// Audiences are always sent. api_scopes is intentionally absent: registry
+// push and pull federation is not the Quay management API exchange path.
+type RobotFederationConfig struct {
+	// ID is the Quay binding id. Send it back on replace so Quay keeps the
+	// existing binding. Empty for a new subject.
+	ID string `json:"id,omitempty"`
+	// Issuer is the exact issuer string. A trailing slash is a different issuer.
+	Issuer string `json:"issuer"`
+	// Subject is the exact token sub claim. Quay does not match patterns.
+	Subject string `json:"subject"`
+	// Audiences are the OIDC aud values Quay must accept. Never omit this field.
+	Audiences []string `json:"audiences"`
+}
