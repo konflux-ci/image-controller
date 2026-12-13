@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/devfile/library/v2 v2.2.1-0.20230418160146-e75481b7eebd
 	github.com/konflux-ci/application-api v0.0.0-20261203143105-e55fcb8b5b78
-	github.com/konflux-ci/build-service/e2e-tests v0.0.0-20261204111536-d083e76ccf36
+	github.com/konflux-ci/build-service/e2e-tests v0.0.0-20261209133303-aaec99cbd793
 	github.com/konflux-ci/e2e-tests v0.0.0-20261203064427-2df1e421ed21
 	github.com/onsi/ginkgo/v2 v2.28.3
 	github.com/onsi/gomega v1.40.0
@@ -150,7 +150,6 @@ require (
 	go.yaml.in/yaml/v2 v2.4.4 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
-	golang.org/x/crypto/openpgp v0.1.0-deprecated // indirect
 	golang.org/x/exp v0.0.0-20260603202125-055de637280b // indirect
 	golang.org/x/mod v0.42.0 // indirect
 	golang.org/x/net v0.62.0 // indirect
