@@ -8,6 +8,8 @@ spec:
     This pipeline automates the process of running end-to-end tests for image-controller
     using a Kind cluster running on AWS. The pipeline provisions the Kind cluster,
     installs Konflux, runs the tests, collects artifacts, and deprovisions the cluster.
+    Before Ginkgo, image-controller-e2e.sh mounts e2e-tests/testdata/oidc-identities.yaml
+    on the image-controller Deployment so oidc-federation specs can assert Quay federation.
   params:
     - name: SNAPSHOT
       description: 'The JSON string representing the snapshot of the application under test.'

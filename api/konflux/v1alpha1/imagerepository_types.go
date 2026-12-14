@@ -171,6 +171,15 @@ type CredentialsStatus struct {
 	// PullRobotAccountName is present only if ImageRepository has labels that connect it to Application and Component.
 	// Holds name of the quay robot account with real (pull only) permissions from the generated repository.
 	PullRobotAccountName string `json:"pull-robot-account,omitempty"`
+
+	// OIDCIssuers lists the issuer URLs whose federated robots were applied for this repository.
+	// Federated robot short names are computed from these issuers and are not stored here.
+	// push-robot-account and pull-robot-account keep the random-suffix robots that back long-lived secrets.
+	OIDCIssuers []string `json:"oidc-issuers,omitempty"`
+
+	// OIDCMessage records subject templates that were skipped, for example a template that
+	// needs a service account when the repository is not linked to a component.
+	OIDCMessage string `json:"oidc-message,omitempty"`
 }
 
 // NotificationStatus shows the status of the notification configuration.

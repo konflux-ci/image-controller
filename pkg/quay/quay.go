@@ -35,6 +35,16 @@ type QuayService interface {
 	GetRobotAccount(organization string, robotName string) (*RobotAccount, error)
 	CreateRobotAccount(organization string, robotName string) (*RobotAccount, error)
 	DeleteRobotAccount(organization string, robotName string) (bool, error)
+	// GetRobotFederation returns the robot's federation bindings.
+	// A missing federation document is an empty list.
+	GetRobotFederation(organization string, robotName string) ([]RobotFederationConfig, error)
+	// ReplaceRobotFederation replaces the robot's federation list.
+	// An empty list deletes the federation document.
+	// Existing bindings are resent with their id so Quay keeps them.
+	// Audiences are always included. api_scopes is never sent.
+	ReplaceRobotFederation(organization string, robotName string, entries []RobotFederationConfig) error
+	// DeleteRobotFederation removes the robot's federation document.
+	DeleteRobotFederation(organization string, robotName string) error
 	AddPermissionsForRepositoryToAccount(organization, imageRepository, accountName string, isRobot, isWrite bool) error
 	RemovePermissionsForRepositoryFromAccount(organization, imageRepository, accountName string, isRobot bool) error
 	ListPermissionsForRepository(organization, imageRepository string) (map[string]UserAccount, error)

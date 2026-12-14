@@ -54,6 +54,8 @@ var (
 	cancel    context.CancelFunc
 	ctx       context.Context
 	log       logr.Logger
+	// testOIDCSettings is shared by the running ImageRepository reconcilers.
+	testOIDCSettings = &OIDCSettings{}
 )
 
 func TestAPIs(t *testing.T) {
@@ -118,6 +120,7 @@ var _ = BeforeSuite(func() {
 		QuayHost:                   quay.TestQuayDomain,
 		QuayOrganization:           quay.TestQuayOrg,
 		QuayImageDefaultVisibility: "public",
+		OIDC:                       testOIDCSettings,
 	}).SetupWithManager(k8sManager)
 	Expect(err).ToNot(HaveOccurred())
 

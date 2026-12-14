@@ -100,6 +100,8 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
+	var oidcIdentitiesFile string
+	var disableLongLivedRobotSecrets bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -111,6 +113,12 @@ func main() {
 		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.StringVar(&oidcIdentitiesFile, "oidc-identities-file", "",
+		"Path to a YAML file of OIDC issuers, subject templates, and audiences. "+
+			"An empty path or an empty file configures no robot federation.")
+	flag.BoolVar(&disableLongLivedRobotSecrets, "disable-long-lived-robot-secrets", false,
+		"Skip creating and updating dockerconfigjson robot secrets and skip linking them to service accounts. "+
+			"Existing secrets are left in place. Federated robots are still created when identities are configured.")
 	zapOpts := zap.Options{
 		TimeEncoder: uberzapcore.ISO8601TimeEncoder,
 		ZapOpts:     []uberzap.Option{uberzap.WithCaller(true)},
@@ -217,6 +225,16 @@ func main() {
 	setupLog.Info(fmt.Sprintf("Quay Org: %s", quayOrganization))
 	setupLog.Info(fmt.Sprintf("Quay Image Default Visibility: %s", quayImageDefaultVisibility))
 
+	oidcIdentities, err := controllers.LoadOIDCIdentities(oidcIdentitiesFile)
+	if err != nil {
+		setupLog.Error(err, "failed to read OIDC identities")
+		os.Exit(2)
+	}
+	oidcSettings := &controllers.OIDCSettings{}
+	oidcSettings.SetIdentities(oidcIdentities)
+	oidcSettings.SetDisableLongLivedRobotSecrets(disableLongLivedRobotSecrets)
+	setupLog.Info("OIDC robot federation", "identities", len(oidcIdentities), "disableLongLivedRobotSecrets", disableLongLivedRobotSecrets)
+
 	if err = (&controllers.ComponentReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
@@ -232,6 +250,7 @@ func main() {
 		QuayHost:                   quayHost,
 		QuayOrganization:           quayOrganization,
 		QuayImageDefaultVisibility: quayImageDefaultVisibility,
+		OIDC:                       oidcSettings,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ImageRepository")
 		os.Exit(1)

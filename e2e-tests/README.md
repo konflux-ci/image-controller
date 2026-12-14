@@ -179,3 +179,36 @@ To run the `image-controller` labelled tests in debug mode using `dlv`, use belo
 cd e2e-tests/tests
 dlv test -- -ginkgo.v -ginkgo.label-filter="image-controller"
 ```
+
+### OIDC federation e2e
+
+These specs assert Quay robot federation reconcile (status, per-issuer robots, application pull robots, cleanup). They do **not** exchange a real OIDC token for a Quay robot token. Issuers in [`testdata/oidc-identities.yaml`](testdata/oidc-identities.yaml) are fake URLs; Quay stores the bindings without contacting them until exchange.
+
+Prerequisites on top of the Kind + Konflux setup above:
+
+1. Deploy an `image-controller` image that includes `--oidc-identities-file` support (this branch or a PR build). Override the image in `operator/pkg/manifests/image-controller/manifests.yaml` before deploy, or patch the running Deployment after deploy.
+2. Use the same Quay org for the operator (`QUAY_ORGANIZATION` / `quaytoken` secret) and for the tests (`DEFAULT_QUAY_ORG` / `DEFAULT_QUAY_ORG_TOKEN`).
+3. Mount the identities file and restart the manager:
+
+```bash
+# from the image-controller repo root, with kubeconfig pointing at the Kind cluster
+./e2e-tests/scripts/enable-oidc-federation.sh
+```
+
+The script creates ConfigMap `image-controller-oidc-identities` in namespace `image-controller`, adds `--oidc-identities-file=/etc/oidc/identities.yaml` to Deployment `image-controller-controller-manager`, and waits for rollout. It is idempotent.
+
+4. Export the usual e2e env vars (`TEST_ENVIRONMENT`, `MY_GITHUB_ORG`, `GITHUB_TOKEN`, `DEFAULT_QUAY_ORG`, `DEFAULT_QUAY_ORG_TOKEN`), then run only the OIDC specs:
+
+```bash
+ginkgo -v --label-filter="oidc-federation" ./e2e-tests/tests/
+```
+
+Or run the full `image-controller` suite (includes OIDC after the enable script):
+
+```bash
+ginkgo -v --label-filter="image-controller" ./e2e-tests/tests/
+```
+
+CI runs `enable-oidc-federation.sh` from [`scripts/image-controller-e2e.sh`](scripts/image-controller-e2e.sh) before Ginkgo, so `konflux-e2e-image-controller` covers these specs automatically.
+
+To undo a local OIDC mount, remove the ConfigMap and restore the Deployment args/volumeMounts (or redeploy Konflux).

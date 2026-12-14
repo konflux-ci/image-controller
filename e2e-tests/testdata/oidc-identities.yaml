@@ -1,0 +1,13 @@
+# Shared by Kind local runs and the Konflux e2e PipelineRun.
+# Issuers are fake: Quay stores federation without contacting them until token exchange.
+identities:
+  - issuer: https://oidc.e2e.example
+    subjectTemplate: "system:serviceaccount:{{.Namespace}}:{{.ServiceAccount}}"
+    integrationTestSubjectTemplate: "system:serviceaccount:{{.Namespace}}:integration-test-{{.Application}}"
+    audiences:
+      - quay.e2e.example
+  - issuer: https://oidc.e2e-b.example
+    subjectTemplate: "system:serviceaccount:{{.Namespace}}:{{.ServiceAccount}}"
+    integrationTestSubjectTemplate: "system:serviceaccount:{{.Namespace}}:integration-test-{{.Application}}"
+    audiences:
+      - quay.e2e.example
