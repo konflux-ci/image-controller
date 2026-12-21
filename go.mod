@@ -6,7 +6,7 @@ require (
 	github.com/go-logr/logr v1.4.4
 	github.com/h2non/gock v1.2.0
 	github.com/konflux-ci/application-api v0.0.0-20261203143105-e55fcb8b5b78
-	github.com/konflux-ci/coverport/instrumentation/go v0.0.0-20261201141127-cb8a794b8f9b
+	github.com/konflux-ci/coverport/instrumentation/go v0.0.0-20261217094817-d3f454df0a2c
 	github.com/onsi/ginkgo/v2 v2.26.0
 	github.com/onsi/gomega v1.38.2
 	github.com/prometheus/client_golang v1.19.1
