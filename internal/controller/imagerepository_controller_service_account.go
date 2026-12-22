@@ -264,6 +264,12 @@ func (r *ImageRepositoryReconciler) VerifyAndFixSecretsLinking(ctx context.Conte
 			return err
 		}
 	}
+	if isComponentLinked(imageRepository, r.IsOldGroup) {
+		if err := r.linkSecretToServiceAccount(ctx, componentSaName, namespacePullSecretName, imageRepository.Namespace, false, false); err != nil {
+			log.Error(err, "failed to link namespace pull secret to component service account", "saName", componentSaName, "SecretName", namespacePullSecretName, l.Action, l.ActionUpdate)
+			return err
+		}
+	}
 
 	imageRepository.Spec.Credentials.VerifyLinking = nil
 	// remove after fully migrated to new group - start (uncomment line below and remove helper call)

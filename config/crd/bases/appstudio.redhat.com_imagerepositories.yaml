@@ -128,6 +128,11 @@ spec:
                       were generated.
                     format: date-time
                     type: string
+                  oidc-application:
+                    description: |-
+                      OIDCApplication is the application label used when application pull robots were last applied.
+                      Reconciliation uses it to revoke the previous application scope after a relabel.
+                    type: string
                   oidc-issuers:
                     description: |-
                       OIDCIssuers lists the issuer URLs whose federated robots were applied for this repository.

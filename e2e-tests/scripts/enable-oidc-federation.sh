@@ -21,20 +21,24 @@ if ! kubectl get deployment "${DEPLOYMENT}" -n "${NAMESPACE}" >/dev/null 2>&1; t
   exit 1
 fi
 
+CHECKSUM="$(sha256sum "${IDENTITIES_FILE}" | awk '{print $1}')"
+
 kubectl create configmap "${CONFIGMAP_NAME}" \
   -n "${NAMESPACE}" \
   --from-file=identities.yaml="${IDENTITIES_FILE}" \
   --dry-run=client -o yaml | kubectl apply -f -
 
 ARGS_JSON="$(kubectl get deployment "${DEPLOYMENT}" -n "${NAMESPACE}" -o jsonpath='{.spec.template.spec.containers[0].args}')"
-if [[ "${ARGS_JSON}" == *"--oidc-identities-file="* ]]; then
-  echo "OIDC identities already configured on ${NAMESPACE}/${DEPLOYMENT}"
-else
+CURRENT_CHECKSUM="$(kubectl get deployment "${DEPLOYMENT}" -n "${NAMESPACE}" -o jsonpath='{.spec.template.metadata.annotations.oidc-identities-checksum}')"
+if [[ "${ARGS_JSON}" != *"--oidc-identities-file="* ]]; then
   kubectl patch deployment "${DEPLOYMENT}" -n "${NAMESPACE}" --type=json -p="[
     {\"op\":\"add\",\"path\":\"/spec/template/spec/volumes/-\",\"value\":{\"name\":\"oidc-identities\",\"configMap\":{\"name\":\"${CONFIGMAP_NAME}\"}}},
     {\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/volumeMounts/-\",\"value\":{\"name\":\"oidc-identities\",\"mountPath\":\"${MOUNT_PATH}\",\"readOnly\":true}},
     {\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"${FLAG}\"}
   ]"
+fi
+if [[ "${CURRENT_CHECKSUM}" != "${CHECKSUM}" ]]; then
+  kubectl patch deployment "${DEPLOYMENT}" -n "${NAMESPACE}" --type=merge -p="{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"oidc-identities-checksum\":\"${CHECKSUM}\"}}}}}"
 fi
 
 kubectl rollout status "deployment/${DEPLOYMENT}" -n "${NAMESPACE}" --timeout=5m

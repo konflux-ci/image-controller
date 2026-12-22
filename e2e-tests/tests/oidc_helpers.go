@@ -19,6 +19,7 @@ import (
 	"github.com/konflux-ci/build-service/e2e-tests/pkg/utils/buildutils"
 	. "github.com/onsi/gomega" //nolint:staticcheck
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -110,19 +111,70 @@ func getLegacyRobotAccountsFromIR(f *framework.Framework, name, namespace string
 }
 
 func patchImageRepositoryLabels(f *framework.Framework, name, namespace string, labels map[string]string) error {
-	u, err := getImageRepositoryUnstructured(f, name, namespace)
+	var last error
+	for attempt := 0; attempt < 5; attempt++ {
+		u, err := getImageRepositoryUnstructured(f, name, namespace)
+		if err != nil {
+			return err
+		}
+		existing := u.GetLabels()
+		if existing == nil {
+			existing = map[string]string{}
+		}
+		for k, v := range labels {
+			existing[k] = v
+		}
+		u.SetLabels(existing)
+		last = f.AsKubeAdmin.CommonController.KubeRest().Update(context.Background(), u)
+		if last == nil || !apierrors.IsConflict(last) {
+			return last
+		}
+		time.Sleep(time.Second)
+	}
+	return last
+}
+
+func expectRepositoryRole(repoPath, robotShort, wantRole string) {
+	Eventually(func(g Gomega) {
+		role, err := getRobotRepositoryRole(repoPath, robotShort)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(role).To(Equal(wantRole))
+	}, 2*time.Minute, 10*time.Second).Should(Succeed())
+}
+
+func getRobotRepositoryRole(repoPath, robotShort string) (string, error) {
+	token := quayOrgToken()
+	if token == "" {
+		return "", fmt.Errorf("DEFAULT_QUAY_ORG_TOKEN is empty")
+	}
+	login := quayOrgName() + "+" + robotShort
+	url := fmt.Sprintf("%s/repository/%s/%s/permissions/user/%s", strings.TrimRight(quayAPIURL(), "/"), quayOrgName(), repoPath, login)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
-	existing := u.GetLabels()
-	if existing == nil {
-		existing = map[string]string{}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
 	}
-	for k, v := range labels {
-		existing[k] = v
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
 	}
-	u.SetLabels(existing)
-	return f.AsKubeAdmin.CommonController.KubeRest().Update(context.Background(), u)
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("get permission for %s on %s: status %d: %s", robotShort, repoPath, resp.StatusCode, string(body))
+	}
+	var parsed struct {
+		Role string `json:"role"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", err
+	}
+	return parsed.Role, nil
 }
 
 func quayAPIURL() string {

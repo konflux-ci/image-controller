@@ -195,7 +195,9 @@ Prerequisites on top of the Kind + Konflux setup above:
 ./e2e-tests/scripts/enable-oidc-federation.sh
 ```
 
-The script creates ConfigMap `image-controller-oidc-identities` in namespace `image-controller`, adds `--oidc-identities-file=/etc/oidc/identities.yaml` to Deployment `image-controller-controller-manager`, and waits for rollout. It is idempotent.
+The script creates ConfigMap `image-controller-oidc-identities` in namespace `image-controller`, adds `--oidc-identities-file=/etc/oidc/identities.yaml` to Deployment `image-controller-controller-manager`, stamps a checksum of the identities file on the pod template so a changed file rolls the manager, and waits for rollout. It is idempotent when the file is unchanged.
+
+A running Konflux operator reconciles that Deployment from its embedded manifest and can drop the flag. For Kind, add the flag and volume to the operator manifest before deploy, or stop the operator before running the script. CI applies the script after the operator task has finished.
 
 4. Export the usual e2e env vars (`TEST_ENVIRONMENT`, `MY_GITHUB_ORG`, `GITHUB_TOKEN`, `DEFAULT_QUAY_ORG`, `DEFAULT_QUAY_ORG_TOKEN`), then run only the OIDC specs:
 

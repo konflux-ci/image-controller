@@ -89,10 +89,46 @@ func (c *QuayClient) ReplaceRobotFederation(organization, robotName string, entr
 		return err
 	}
 	statusCode := resp.GetStatusCode()
-	if statusCode == http.StatusOK || statusCode == http.StatusCreated || statusCode == http.StatusNoContent {
-		return nil
+	if statusCode != http.StatusOK && statusCode != http.StatusCreated && statusCode != http.StatusNoContent {
+		return federationStatusError("replace robot federation", shortName, resp)
 	}
-	return federationStatusError("replace robot federation", shortName, resp)
+	stored, err := c.GetRobotFederation(organization, shortName)
+	if err != nil {
+		return err
+	}
+	if !federationDocumentsMatch(stored, entries) {
+		return fmt.Errorf("quay federation for robot %s did not persist the requested audiences", shortName)
+	}
+	return nil
+}
+
+func federationDocumentsMatch(stored, desired []RobotFederationConfig) bool {
+	if len(stored) != len(desired) {
+		return false
+	}
+	storedByKey := map[string][]string{}
+	for _, entry := range stored {
+		storedByKey[entry.Issuer+"\n"+entry.Subject] = entry.Audiences
+	}
+	for _, entry := range desired {
+		audiences, ok := storedByKey[entry.Issuer+"\n"+entry.Subject]
+		if !ok || !equalStringSlice(audiences, entry.Audiences) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // DeleteRobotFederation removes every federation binding on the robot.

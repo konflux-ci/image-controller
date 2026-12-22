@@ -180,6 +180,10 @@ type CredentialsStatus struct {
 	// OIDCMessage records subject templates that were skipped, for example a template that
 	// needs a service account when the repository is not linked to a component.
 	OIDCMessage string `json:"oidc-message,omitempty"`
+
+	// OIDCApplication is the application label used when application pull robots were last applied.
+	// Reconciliation uses it to revoke the previous application scope after a relabel.
+	OIDCApplication string `json:"oidc-application,omitempty"`
 }
 
 // NotificationStatus shows the status of the notification configuration.

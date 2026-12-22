@@ -157,20 +157,24 @@ var _ = Describe("Image repository OIDC federation", func() {
 		Expect(spy.hasPermission(namespaceRobot, true)).To(BeFalse())
 
 		imageRepository := getImageRepository(repoKey)
-		secretKeys := []types.NamespacedName{
+		perRepoSecrets := []types.NamespacedName{
 			{Name: imageRepository.Name + "-img-push", Namespace: oidcFederationNamespace},
 			{Name: imageRepository.Name + "-img-pull", Namespace: oidcFederationNamespace},
-			{Name: namespacePullSecretName, Namespace: oidcFederationNamespace},
 		}
 		Consistently(func() bool {
-			for _, key := range secretKeys {
+			for _, key := range perRepoSecrets {
 				err := k8sClient.Get(ctx, key, &corev1.Secret{})
 				if !k8sErrors.IsNotFound(err) {
 					return false
 				}
 			}
-			return len(serviceAccountSecretNames(oidcFederationNamespace, saName)) == 0
+			return true
 		}, ensureTimeout, interval).Should(BeTrue())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: namespacePullSecretName, Namespace: oidcFederationNamespace}, &corev1.Secret{})).To(Succeed())
+		Eventually(func() []string {
+			return serviceAccountSecretNames(oidcFederationNamespace, saName)
+		}, timeout, interval).Should(ContainElement(namespacePullSecretName))
+		Expect(serviceAccountSecretNames(oidcFederationNamespace, saName)).NotTo(ContainElement(imageRepository.Name + "-img-push"))
 
 		regenerate := true
 		Eventually(func() error {
@@ -188,7 +192,7 @@ var _ = Describe("Image repository OIDC federation", func() {
 			current := getImageRepository(repoKey)
 			return current.Spec.Credentials == nil || current.Spec.Credentials.RegenerateToken == nil
 		}, timeout, interval).Should(BeTrue())
-		Expect(k8sErrors.IsNotFound(k8sClient.Get(ctx, secretKeys[0], &corev1.Secret{}))).To(BeTrue())
+		Expect(k8sErrors.IsNotFound(k8sClient.Get(ctx, perRepoSecrets[0], &corev1.Secret{}))).To(BeTrue())
 	})
 
 	It("does not call federation when no identities are configured", func() {

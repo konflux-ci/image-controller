@@ -84,6 +84,10 @@ func TestQuayClient_RobotFederation(t *testing.T) {
 			}).
 			Reply(http.StatusOK).
 			JSON(want)
+		gock.New(testQuayApiUrl).
+			Get(federationPath).
+			Reply(http.StatusOK).
+			JSON(want)
 
 		err := client.ReplaceRobotFederation("org", robot, []RobotFederationConfig{{
 			Issuer:    "https://oidc.example.com",
@@ -124,6 +128,10 @@ func TestQuayClient_RobotFederation(t *testing.T) {
 				req.Body = io.NopCloser(bytes.NewReader(posted))
 				return true, nil
 			}).
+			Reply(http.StatusOK).
+			JSON(want)
+		gock.New(testQuayApiUrl).
+			Get(federationPath).
 			Reply(http.StatusOK).
 			JSON(want)
 

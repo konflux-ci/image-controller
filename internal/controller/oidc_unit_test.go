@@ -204,8 +204,8 @@ func TestLoadOIDCIdentities(t *testing.T) {
 	if got, err := LoadOIDCIdentities(""); err != nil || got != nil {
 		t.Fatalf("empty path = %#v, %v", got, err)
 	}
-	if got, err := LoadOIDCIdentities(filepath.Join(t.TempDir(), "missing.yaml")); err != nil || got != nil {
-		t.Fatalf("missing file = %#v, %v", got, err)
+	if _, err := LoadOIDCIdentities(filepath.Join(t.TempDir(), "missing.yaml")); err == nil || !strings.Contains(err.Error(), "read oidc identities file") {
+		t.Fatalf("missing file err = %v", err)
 	}
 
 	emptyPath := filepath.Join(t.TempDir(), "empty.yaml")
@@ -332,6 +332,32 @@ identities:
 	_, err = LoadOIDCIdentities(badYAML)
 	if err == nil || !strings.Contains(err.Error(), "parse oidc identities file") {
 		t.Fatalf("err = %v", err)
+	}
+
+	unknown := filepath.Join(t.TempDir(), "unknown.yaml")
+	if err := os.WriteFile(unknown, []byte("identities:\n  - issuer: https://oidc.example\n    subjectTemplate: x\n    audiences: [quay]\n    typo: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadOIDCIdentities(unknown)
+	if err == nil || !strings.Contains(err.Error(), "parse oidc identities file") {
+		t.Fatalf("unknown field err = %v", err)
+	}
+
+	conflict := filepath.Join(t.TempDir(), "conflict.yaml")
+	if err := os.WriteFile(conflict, []byte(`
+identities:
+  - issuer: https://oidc.example
+    subjectTemplate: fixed
+    audiences: ["a"]
+  - issuer: https://oidc.example
+    subjectTemplate: fixed
+    audiences: ["b"]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadOIDCIdentities(conflict)
+	if err == nil || !strings.Contains(err.Error(), "conflicting audiences") {
+		t.Fatalf("conflict err = %v", err)
 	}
 }
 

@@ -1,10 +1,13 @@
 package e2e
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/devfile/library/v2/pkg/util"
+	applicationApi "github.com/konflux-ci/application-api/api/konflux/v1alpha1"
 	"github.com/konflux-ci/build-service/e2e-tests/pkg/constants"
 	"github.com/konflux-ci/build-service/e2e-tests/pkg/framework"
 	"github.com/konflux-ci/build-service/e2e-tests/pkg/utils"
@@ -12,6 +15,8 @@ import (
 	. "github.com/onsi/ginkgo/v2" //nolint:staticcheck
 	. "github.com/onsi/gomega"    //nolint:staticcheck
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 var _ = framework.ImageControllerSuiteDescribe("OIDC federation", Label("image-controller", "oidc-federation"), func() {
@@ -40,13 +45,34 @@ var _ = framework.ImageControllerSuiteDescribe("OIDC federation", Label("image-c
 		})
 
 		AfterAll(func() {
-			if CurrentSpecReport().Failed() {
+			if f == nil {
 				return
 			}
 			_ = f.AsKubeAdmin.CommonController.DeleteImageRepositoryCR(imageRepositoryName, testNamespace)
+			_ = f.AsKubeAdmin.CommonController.DeleteComponent(componentName, testNamespace)
 		})
 
 		It("creates a component-linked ImageRepository with an application label", func() {
+			_, err = f.AsKubeAdmin.CommonController.CreateComponent(&applicationApi.Component{
+				ObjectMeta: metav1.ObjectMeta{Name: componentName, Namespace: testNamespace},
+				Spec: applicationApi.ComponentSpec{
+					Source: applicationApi.ComponentSource{
+						GitURL: "https://github.com/example/oidc",
+						Versions: []applicationApi.ComponentVersion{{
+							Name:     "latest",
+							Revision: "main",
+						}},
+					},
+				},
+			})
+			Expect(err).ShouldNot(HaveOccurred(), fmt.Sprintf("failed to create component %q", componentName))
+
+			sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "build-pipeline-" + componentName, Namespace: testNamespace}}
+			err = f.AsKubeAdmin.CommonController.KubeRest().Create(context.Background(), sa)
+			if err != nil && !apierrors.IsAlreadyExists(err) {
+				Expect(err).ShouldNot(HaveOccurred(), "failed to create component service account")
+			}
+
 			_, err = f.AsKubeAdmin.CommonController.CreateImageRepositoryCR(imageRepositoryName, testNamespace, "public", "", componentName, false, false)
 			Expect(err).ShouldNot(HaveOccurred(), fmt.Sprintf("failed to create image repository cr: %q", imageRepositoryName))
 
@@ -61,7 +87,7 @@ var _ = framework.ImageControllerSuiteDescribe("OIDC federation", Label("image-c
 
 			imageRepoName, err = f.AsKubeAdmin.CommonController.GetImageNameFromImageRepositoryCR(testNamespace, imageRepositoryName)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(imageRepoName).To(Equal(testNamespace + "/" + imageRepositoryName))
+			Expect(imageRepoName).To(Equal(testNamespace + "/" + componentName))
 		})
 
 		It("records both configured issuers on status without an oidc-message", func() {
@@ -92,6 +118,10 @@ var _ = framework.ImageControllerSuiteDescribe("OIDC federation", Label("image-c
 			expectFederationExact(federatedPullA, oidcE2EIssuerA, wantSubject, wantAudiences)
 			expectFederationExact(federatedPushB, oidcE2EIssuerB, wantSubject, wantAudiences)
 			expectFederationExact(federatedPullB, oidcE2EIssuerB, wantSubject, wantAudiences)
+			expectRepositoryRole(imageRepoName, federatedPushA, "write")
+			expectRepositoryRole(imageRepoName, federatedPullA, "read")
+			expectRepositoryRole(imageRepoName, federatedPushB, "write")
+			expectRepositoryRole(imageRepoName, federatedPullB, "read")
 		})
 
 		It("creates an application pull robot per issuer for the integration-test subject", func() {
@@ -120,6 +150,8 @@ var _ = framework.ImageControllerSuiteDescribe("OIDC federation", Label("image-c
 
 			expectFederationExact(appPullA, oidcE2EIssuerA, wantSubject, wantAudiences)
 			expectFederationExact(appPullB, oidcE2EIssuerB, wantSubject, wantAudiences)
+			expectRepositoryRole(imageRepoName, appPullA, "read")
+			expectRepositoryRole(imageRepoName, appPullB, "read")
 		})
 
 		It("keeps legacy random-suffix robots and long-lived secrets", func() {
@@ -169,10 +201,23 @@ var _ = framework.ImageControllerSuiteDescribe("OIDC federation", Label("image-c
 				}, 2*time.Minute, 10*time.Second).Should(BeFalse(), "robot %s should be deleted", robot)
 			}
 
-			_, err = f.AsKubeAdmin.CommonController.GetSecret(testNamespace, pullSecret.Name)
-			Expect(err).To(MatchError(ContainSubstring("not found")))
-			_, err = f.AsKubeAdmin.CommonController.GetSecret(testNamespace, pushSecret.Name)
-			Expect(err).To(MatchError(ContainSubstring("not found")))
+			Eventually(func() error {
+				_, getErr := f.AsKubeAdmin.CommonController.GetSecret(testNamespace, pullSecret.Name)
+				if getErr == nil {
+					return fmt.Errorf("pull secret %s still exists", pullSecret.Name)
+				}
+				if !apierrors.IsNotFound(getErr) && !strings.Contains(getErr.Error(), "not found") {
+					return getErr
+				}
+				_, getErr = f.AsKubeAdmin.CommonController.GetSecret(testNamespace, pushSecret.Name)
+				if getErr == nil {
+					return fmt.Errorf("push secret %s still exists", pushSecret.Name)
+				}
+				if !apierrors.IsNotFound(getErr) && !strings.Contains(getErr.Error(), "not found") {
+					return getErr
+				}
+				return nil
+			}, 2*time.Minute, 5*time.Second).Should(Succeed())
 		})
 	})
 })

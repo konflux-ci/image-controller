@@ -384,8 +384,10 @@ func (r *ImageRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				}
 			}
 
-			// Do not block deletion on failures
-			r.CleanupImageRepository(ctx, imageRepository, !(imageRepositoryFound || skipDeletion))
+			if err := r.CleanupImageRepository(ctx, imageRepository, !(imageRepositoryFound || skipDeletion)); err != nil {
+				log.Error(err, "failed to clean up image repository; keeping finalizer", l.Action, l.ActionDelete)
+				return ctrl.Result{}, err
+			}
 
 			// remove after fully migrated to new group
 			if !r.IsOldGroup {
@@ -495,11 +497,21 @@ func (r *ImageRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// Finalizer is present, image repository should exist.
 	imageNameInOrg, imageUrl := r.getQuayImageNameAndURL(imageRepository, r.IsOldGroup)
 
+	if !r.longLivedRobotSecretsDisabled() {
+		if err := r.ensureLongLivedRobotSecrets(ctx, imageRepository); err != nil {
+			log.Error(err, "failed to ensure long-lived robot secrets")
+			return ctrl.Result{}, err
+		}
+	}
+
 	// Check status fields and mark the object as damaged if status was lost.
+	// Secret names are omitted while --disable-long-lived-robot-secrets is set.
 	s := imageRepository.Status
+	missingLongLivedSecrets := !r.longLivedRobotSecretsDisabled() &&
+		(s.Credentials.PushSecretName == "" || s.Credentials.PullSecretName == "")
 	if s.State == "" || s.Image.URL == "" || s.Image.Visibility == "" ||
 		s.Credentials.PushRobotAccountName == "" || s.Credentials.PullRobotAccountName == "" ||
-		s.Credentials.PushSecretName == "" || s.Credentials.PullSecretName == "" {
+		missingLongLivedSecrets {
 		imageRepository.Status.State = irv1alpha1.ImageRepositoryStateDamaged
 		// remove after fully migrated to new group
 		if !r.IsOldGroup {
@@ -595,12 +607,11 @@ func (r *ImageRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				log.Error(err, "failed to link push secret to component service account", "SaName", componentSaName, "SecretName", pushSecretName, l.Action, l.ActionUpdate)
 				return ctrl.Result{}, err
 			}
-
-			// link namespace pull secret to component SA
-			if err := r.linkSecretToServiceAccount(ctx, componentSaName, namespacePullSecretName, imageRepository.Namespace, false, false); err != nil {
-				log.Error(err, "failed to link namespace pull secret to component service account", "SaName", componentSaName, "SecretName", namespacePullSecretName, l.Action, l.ActionUpdate)
-				return ctrl.Result{}, err
-			}
+		}
+		// The namespace pull secret stays long-lived even when per-repository secrets are disabled.
+		if err := r.linkSecretToServiceAccount(ctx, componentSaName, namespacePullSecretName, imageRepository.Namespace, false, false); err != nil {
+			log.Error(err, "failed to link namespace pull secret to component service account", "SaName", componentSaName, "SecretName", namespacePullSecretName, l.Action, l.ActionUpdate)
+			return ctrl.Result{}, err
 		}
 
 		var updateComponentAnnotation string
@@ -955,12 +966,6 @@ func (r *ImageRepositoryReconciler) ProvisionImageRepository(ctx context.Context
 		return err
 	}
 
-	if err := r.reconcileOIDCFederation(ctx, imageRepository); err != nil {
-		return err
-	}
-	appliedOIDCIssuers := append([]string(nil), imageRepository.Status.Credentials.OIDCIssuers...)
-	oidcMessage := imageRepository.Status.Credentials.OIDCMessage
-
 	var notificationStatus []irv1alpha1.NotificationStatus
 	if notificationStatus, err = r.SetNotifications(ctx, imageRepository); err != nil {
 		return err
@@ -972,11 +977,11 @@ func (r *ImageRepositoryReconciler) ProvisionImageRepository(ctx context.Context
 	status.Image.Visibility = imageRepository.Spec.Image.Visibility
 	status.Credentials.GenerationTimestamp = &metav1.Time{Time: time.Now()}
 	status.Credentials.PushRobotAccountName = pushCredentialsInfo.RobotAccountName
-	status.Credentials.PushSecretName = pushCredentialsInfo.SecretName
 	status.Credentials.PullRobotAccountName = pullCredentialsInfo.RobotAccountName
-	status.Credentials.PullSecretName = pullCredentialsInfo.SecretName
-	status.Credentials.OIDCIssuers = appliedOIDCIssuers
-	status.Credentials.OIDCMessage = oidcMessage
+	if !r.longLivedRobotSecretsDisabled() {
+		status.Credentials.PushSecretName = pushCredentialsInfo.SecretName
+		status.Credentials.PullSecretName = pullCredentialsInfo.SecretName
+	}
 	status.Notifications = notificationStatus
 
 	if imageRepository.Annotations == nil {
@@ -1114,6 +1119,20 @@ func (r *ImageRepositoryReconciler) ProvisionImageRepositoryAccess(ctx context.C
 func (r *ImageRepositoryReconciler) RegenerateImageRepositoryCredentials(ctx context.Context, imageRepository *irv1alpha1.ImageRepository) error {
 	log := ctrllog.FromContext(ctx)
 
+	if r.longLivedRobotSecretsDisabled() {
+		imageRepository.Spec.Credentials.RegenerateToken = nil
+		imageRepository.Status.Message = "skipped robot token rotation because --disable-long-lived-robot-secrets is set"
+		if err := r.updateImageRepository(ctx, imageRepository); err != nil {
+			log.Error(err, "failed to clear skipped robot token rotation", l.Action, l.ActionUpdate)
+			return err
+		}
+		if err := r.updateImageRepositoryStatus(ctx, imageRepository); err != nil {
+			log.Error(err, "failed to record skipped robot token rotation", l.Action, l.ActionUpdate)
+			return err
+		}
+		return nil
+	}
+
 	if err := r.RegenerateImageRepositoryAccessToken(ctx, imageRepository, false); err != nil {
 		return err
 	}
@@ -1217,10 +1236,12 @@ func (r *ImageRepositoryReconciler) RegenerateNamespaceRobotAccessToken(ctx cont
 }
 
 // CleanupImageRepository deletes image repository and corresponding robot account(s).
-func (r *ImageRepositoryReconciler) CleanupImageRepository(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, removeRepository bool) {
+func (r *ImageRepositoryReconciler) CleanupImageRepository(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, removeRepository bool) error {
 	log := ctrllog.FromContext(ctx).WithName("RepositoryCleanup")
 
-	r.cleanupFederatedRobots(ctx, imageRepository)
+	if err := r.cleanupFederatedRobots(ctx, imageRepository); err != nil {
+		return err
+	}
 
 	robotAccountName := imageRepository.Status.Credentials.PushRobotAccountName
 	if robotAccountName != "" {
@@ -1248,7 +1269,7 @@ func (r *ImageRepositoryReconciler) CleanupImageRepository(ctx context.Context, 
 
 	if !removeRepository {
 		log.Info("Skipping the removal of image repository", "RepoName", imageRepositoryUrl)
-		return
+		return nil
 	}
 
 	isImageRepositoryDeleted, err := r.QuayClient.DeleteRepository(r.QuayOrganization, imageRepositoryName)
@@ -1258,6 +1279,7 @@ func (r *ImageRepositoryReconciler) CleanupImageRepository(ctx context.Context, 
 	if isImageRepositoryDeleted {
 		log.Info("Deleted image repository", "ImageRepository", imageRepositoryName, l.Action, l.ActionDelete)
 	}
+	return nil
 }
 
 func (r *ImageRepositoryReconciler) ChangeImageRepositoryVisibility(ctx context.Context, imageRepository *irv1alpha1.ImageRepository) error {
@@ -1312,9 +1334,9 @@ func (r *ImageRepositoryReconciler) ChangeImageRepositoryVisibility(ctx context.
 
 func (r *ImageRepositoryReconciler) EnsureSecret(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, secretName string, robotAccount *quay.RobotAccount, imageURL string, setOwnership bool) error {
 	log := ctrllog.FromContext(ctx).WithValues("SecretName", secretName)
-	if r.longLivedRobotSecretsDisabled() {
-		// Leave an existing secret in place. Quay still stores the robot token
-		// returned by create; deleting that token is out of scope.
+	if r.longLivedRobotSecretsDisabled() && secretName != namespacePullSecretName {
+		// Leave an existing per-repository secret in place. The namespace pull
+		// secret stays long-lived because that robot is not federated.
 		log.Info("skipping long-lived robot secret because --disable-long-lived-robot-secrets is set")
 		return nil
 	}
@@ -1401,6 +1423,43 @@ func generateQuayRobotAccountName(imageRepositoryName string, isPullOnly bool) s
 	}
 	robotAccountName = removeDuplicateUnderscores(robotAccountName)
 	return robotAccountName
+}
+
+// ensureLongLivedRobotSecrets recreates per-repository dockerconfig secrets that
+// were skipped while --disable-long-lived-robot-secrets was set.
+func (r *ImageRepositoryReconciler) ensureLongLivedRobotSecrets(ctx context.Context, imageRepository *irv1alpha1.ImageRepository) error {
+	changed := false
+	for _, isPullOnly := range []bool{false, true} {
+		secretName := getSecretName(imageRepository, isPullOnly, r.IsOldGroup)
+		secret := &corev1.Secret{}
+		err := r.Client.Get(ctx, types.NamespacedName{Namespace: imageRepository.Namespace, Name: secretName}, secret)
+		if err != nil && !errors.IsNotFound(err) {
+			return err
+		}
+		statusName := imageRepository.Status.Credentials.PushSecretName
+		if isPullOnly {
+			statusName = imageRepository.Status.Credentials.PullSecretName
+		}
+		if err == nil && statusName != "" {
+			continue
+		}
+		access, err := r.ProvisionImageRepositoryAccess(ctx, imageRepository, isPullOnly)
+		if err != nil {
+			return err
+		}
+		if isPullOnly {
+			imageRepository.Status.Credentials.PullRobotAccountName = access.RobotAccountName
+			imageRepository.Status.Credentials.PullSecretName = access.SecretName
+		} else {
+			imageRepository.Status.Credentials.PushRobotAccountName = access.RobotAccountName
+			imageRepository.Status.Credentials.PushSecretName = access.SecretName
+		}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return r.updateImageRepositoryStatus(ctx, imageRepository)
 }
 
 func sanitizeNameForQuay(name string) string {

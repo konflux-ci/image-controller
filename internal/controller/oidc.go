@@ -20,7 +20,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -60,6 +59,7 @@ type OIDCIdentity struct {
 	Audiences []string `yaml:"audiences"`
 }
 
+// oidcIdentitiesFile is the YAML document read from --oidc-identities-file.
 type oidcIdentitiesFile struct {
 	Identities []OIDCIdentity `yaml:"identities"`
 }
@@ -113,6 +113,8 @@ func (s *OIDCSettings) DisableLongLivedRobotSecrets() bool {
 	return s.disableLongLivedRobotSecrets
 }
 
+// cloneOIDCIdentities copies identities and their audience slices.
+// A nil input stays nil so "no federation" is distinct from an empty list.
 func cloneOIDCIdentities(identities []OIDCIdentity) []OIDCIdentity {
 	if identities == nil {
 		return nil
@@ -128,10 +130,9 @@ func cloneOIDCIdentities(identities []OIDCIdentity) []OIDCIdentity {
 }
 
 // LoadOIDCIdentities reads the --oidc-identities-file YAML.
-// An empty path, a missing file, or an empty file yields no identities and no error.
-// The controller then makes no federation HTTP calls. Issuers previously recorded
-// on ImageRepository status are removed with the robot delete API, because that
-// trust is no longer configured.
+// An empty path or an explicitly empty file yields no identities and no error.
+// A configured path that cannot be read is an error so startup fails instead of
+// treating a missing mount as "delete every federated robot".
 func LoadOIDCIdentities(path string) ([]OIDCIdentity, error) {
 	if path == "" {
 		return nil, nil
@@ -140,16 +141,15 @@ func LoadOIDCIdentities(path string) ([]OIDCIdentity, error) {
 	// #nosec G304 -- operator config path from --oidc-identities-file, not request input
 	data, err := os.ReadFile(path) //nolint:gosec
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("read oidc identities file: %w", err)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, nil
 	}
 	var file oidcIdentitiesFile
-	if err := yaml.Unmarshal(data, &file); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&file); err != nil {
 		return nil, fmt.Errorf("parse oidc identities file: %w", err)
 	}
 	if len(file.Identities) == 0 {
@@ -160,9 +160,43 @@ func LoadOIDCIdentities(path string) ([]OIDCIdentity, error) {
 			return nil, err
 		}
 	}
+	if err := validateOIDCIdentitySet(file.Identities); err != nil {
+		return nil, err
+	}
 	return file.Identities, nil
 }
 
+// validateOIDCIdentitySet rejects the same issuer and subject template when the
+// audience lists differ. Load time catches that so reconcile does not fail on every pass.
+func validateOIDCIdentitySet(identities []OIDCIdentity) error {
+	type subjectKey struct {
+		issuer  string
+		subject string
+	}
+	seen := map[subjectKey][]string{}
+	check := func(index int, issuer, subject, field string, audiences []string) error {
+		if subject == "" {
+			return nil
+		}
+		key := subjectKey{issuer: issuer, subject: field + "\n" + subject}
+		if previous, ok := seen[key]; ok && !slices.Equal(previous, audiences) {
+			return fmt.Errorf("identities[%d]: issuer %s %s has conflicting audiences", index, issuer, field)
+		}
+		seen[key] = append([]string(nil), audiences...)
+		return nil
+	}
+	for i, identity := range identities {
+		if err := check(i, identity.Issuer, identity.SubjectTemplate, "subjectTemplate", identity.Audiences); err != nil {
+			return err
+		}
+		if err := check(i, identity.Issuer, identity.IntegrationTestSubjectTemplate, "integrationTestSubjectTemplate", identity.Audiences); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateOIDCIdentity checks one identity's issuer, audiences, and templates.
 func validateOIDCIdentity(index int, identity OIDCIdentity) error {
 	if identity.Issuer == "" {
 		return fmt.Errorf("identities[%d]: issuer is required", index)
@@ -173,10 +207,8 @@ func validateOIDCIdentity(index int, identity OIDCIdentity) error {
 	if len(identity.Audiences) == 0 {
 		return fmt.Errorf("identities[%d]: audiences are required", index)
 	}
-	for _, audience := range identity.Audiences {
-		if audience == "" {
-			return fmt.Errorf("identities[%d]: audience must be a non-empty string", index)
-		}
+	if slices.Contains(identity.Audiences, "") {
+		return fmt.Errorf("identities[%d]: audience must be a non-empty string", index)
 	}
 	if identity.SubjectTemplate != "" {
 		if _, err := template.New("subject").Option("missingkey=error").Parse(identity.SubjectTemplate); err != nil {
@@ -241,12 +273,15 @@ func quayRobotLoginName(organization, shortName string) string {
 	return organization + "+" + shortName
 }
 
+// renderedOIDCSubject is one federation entry after template rendering.
+// Issuer, subject, and audiences are the values sent to Quay.
 type renderedOIDCSubject struct {
 	Issuer    string
 	Subject   string
 	Audiences []string
 }
 
+// oidcIdentities returns the configured identities. A nil OIDC settings pointer means none.
 func (r *ImageRepositoryReconciler) oidcIdentities() []OIDCIdentity {
 	if r.OIDC == nil {
 		return nil
@@ -254,6 +289,8 @@ func (r *ImageRepositoryReconciler) oidcIdentities() []OIDCIdentity {
 	return r.OIDC.Identities()
 }
 
+// longLivedRobotSecretsDisabled reports whether per-repository dockerconfig secrets
+// are skipped. A nil OIDC settings pointer leaves those secrets enabled.
 func (r *ImageRepositoryReconciler) longLivedRobotSecretsDisabled() bool {
 	return r.OIDC != nil && r.OIDC.DisableLongLivedRobotSecrets()
 }
@@ -268,33 +305,77 @@ func (r *ImageRepositoryReconciler) longLivedRobotSecretsDisabled() bool {
 func (r *ImageRepositoryReconciler) reconcileOIDCFederation(ctx context.Context, imageRepository *irv1alpha1.ImageRepository) error {
 	identities := r.oidcIdentities()
 	previous := append([]string(nil), imageRepository.Status.Credentials.OIDCIssuers...)
-	if len(identities) == 0 && len(previous) == 0 {
+	previousApp := imageRepository.Status.Credentials.OIDCApplication
+	if len(identities) == 0 && len(previous) == 0 && previousApp == "" {
 		return nil
 	}
 
 	imageName, _ := r.getQuayImageNameAndURL(imageRepository, r.IsOldGroup)
 	application := imageRepository.Labels[ApplicationNameLabelName]
+	if len(identities) == 0 {
+		return r.clearRecordedFederation(ctx, imageRepository, imageName, application, previous, previousApp)
+	}
+
+	plan, err := r.desiredOIDCFederation(ctx, imageRepository, imageName, application, previous, previousApp, identities)
+	if err != nil {
+		return err
+	}
+	applied, appliedApp, err := r.applyOIDCFederation(ctx, imageRepository, plan)
+	if err != nil {
+		return err
+	}
+	if err := r.revokePreviousApplication(ctx, imageRepository, plan); err != nil {
+		return err
+	}
+	if err := r.deleteRemovedIssuers(ctx, imageRepository, plan, applied); err != nil {
+		return err
+	}
+	recordOIDCStatus(imageRepository, applied, plan.message, appliedApp)
+	return nil
+}
+
+// oidcIssuerPlan is the federation desired for one ImageRepository.
+// Issuers includes previously applied issuers so a removed role can be revoked.
+type oidcIssuerPlan struct {
+	imageName           string
+	application         string
+	previous            []string
+	previousApp         string
+	message             string
+	componentByIssuer   map[string][]renderedOIDCSubject
+	integrationByIssuer map[string][]renderedOIDCSubject
+	issuers             []string
+}
+
+// clearRecordedFederation deletes robots recorded for a repository whose identities
+// configuration is now empty, then clears the OIDC status fields.
+func (r *ImageRepositoryReconciler) clearRecordedFederation(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, imageName, application string, previous []string, previousApp string) error {
+	if err := r.deleteIssuersForApplications(ctx, imageRepository, imageName, application, previousApp, previous); err != nil {
+		return err
+	}
+	imageRepository.Status.Credentials.OIDCIssuers = nil
+	imageRepository.Status.Credentials.OIDCMessage = ""
+	imageRepository.Status.Credentials.OIDCApplication = ""
+	return nil
+}
+
+// desiredOIDCFederation renders component and integration subjects. Component
+// subjects from other ImageRepositories on the same Quay URL are included.
+func (r *ImageRepositoryReconciler) desiredOIDCFederation(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, imageName, application string, previous []string, previousApp string, identities []OIDCIdentity) (oidcIssuerPlan, error) {
 	serviceAccount := ""
 	if isComponentLinked(imageRepository, r.IsOldGroup) {
 		serviceAccount = getComponentSaName(componentNameFromImageRepository(imageRepository, r.IsOldGroup))
 	}
-
-	if len(identities) == 0 {
-		if err := r.deleteIssuersRobots(ctx, imageRepository, imageName, application, previous); err != nil {
-			return err
-		}
-		imageRepository.Status.Credentials.OIDCIssuers = nil
-		imageRepository.Status.Credentials.OIDCMessage = ""
-		return nil
-	}
-
 	componentSubjects, integrationSubjects, message, err := renderOIDCSubjects(identities, imageRepository.Namespace, serviceAccount, application)
 	if err != nil {
-		return err
+		return oidcIssuerPlan{}, err
+	}
+	componentSubjects, err = r.componentSubjectsForImage(ctx, imageRepository, imageName, identities, componentSubjects)
+	if err != nil {
+		return oidcIssuerPlan{}, err
 	}
 	componentByIssuer := groupOIDCSubjects(componentSubjects)
 	integrationByIssuer := groupOIDCSubjects(integrationSubjects)
-
 	issuerSet := map[string]struct{}{}
 	for issuer := range componentByIssuer {
 		issuerSet[issuer] = struct{}{}
@@ -302,83 +383,217 @@ func (r *ImageRepositoryReconciler) reconcileOIDCFederation(ctx context.Context,
 	for issuer := range integrationByIssuer {
 		issuerSet[issuer] = struct{}{}
 	}
-	applied := make([]string, 0, len(issuerSet))
-	for _, issuer := range sortedKeys(issuerSet) {
-		kept := false
-		if subjects := componentByIssuer[issuer]; len(subjects) > 0 {
-			pushName := federatedRobotShortName(imageName, issuer, false)
-			pullName := federatedRobotShortName(imageName, issuer, true)
-			if err := r.ensureFederatedRobot(ctx, pushName, imageName, true, subjects); err != nil {
-				return err
-			}
-			if err := r.ensureFederatedRobot(ctx, pullName, imageName, false, subjects); err != nil {
-				return err
-			}
-			kept = true
+	for _, issuer := range previous {
+		if issuer != "" {
+			issuerSet[issuer] = struct{}{}
 		}
-		if subjects := integrationByIssuer[issuer]; len(subjects) > 0 && application != "" {
-			appRobot := federatedRobotShortName(applicationPullRobotScope(imageRepository.Namespace, application), issuer, true)
-			if err := r.ensureFederatedRobot(ctx, appRobot, imageName, false, subjects); err != nil {
-				return err
-			}
-			kept = true
+	}
+	return oidcIssuerPlan{
+		imageName:           imageName,
+		application:         application,
+		previous:            previous,
+		previousApp:         previousApp,
+		message:             message,
+		componentByIssuer:   componentByIssuer,
+		integrationByIssuer: integrationByIssuer,
+		issuers:             sortedKeys(issuerSet),
+	}, nil
+}
+
+// applyOIDCFederation ensures robots for issuers that still have subjects and
+// deletes repository robots whose component subjects are gone. Issuers that
+// disappeared entirely are removed later by deleteRemovedIssuers.
+func (r *ImageRepositoryReconciler) applyOIDCFederation(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, plan oidcIssuerPlan) ([]string, string, error) {
+	applied := make([]string, 0, len(plan.issuers))
+	appliedApp := ""
+	for _, issuer := range plan.issuers {
+		kept, applicationApplied, err := r.applyIssuerFederation(ctx, imageRepository, plan, issuer)
+		if err != nil {
+			return nil, "", err
+		}
+		if applicationApplied {
+			appliedApp = plan.application
 		}
 		if kept {
 			applied = append(applied, issuer)
 		}
 	}
+	return applied, appliedApp, nil
+}
 
-	removed := make([]string, 0)
+// applyIssuerFederation reports whether the issuer is still applied, and whether
+// this reconcile used the current application label for an application pull robot.
+func (r *ImageRepositoryReconciler) applyIssuerFederation(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, plan oidcIssuerPlan, issuer string) (bool, bool, error) {
+	kept := false
+	componentSubjects := plan.componentByIssuer[issuer]
+	if len(componentSubjects) > 0 {
+		pushName := federatedRobotShortName(plan.imageName, issuer, false)
+		pullName := federatedRobotShortName(plan.imageName, issuer, true)
+		if err := r.ensureFederatedRobot(ctx, pushName, plan.imageName, true, componentSubjects); err != nil {
+			return false, false, err
+		}
+		if err := r.ensureFederatedRobot(ctx, pullName, plan.imageName, false, componentSubjects); err != nil {
+			return false, false, err
+		}
+		kept = true
+	} else if slices.Contains(plan.previous, issuer) {
+		if err := r.deleteQuayRobot(ctx, federatedRobotShortName(plan.imageName, issuer, false)); err != nil {
+			return false, false, err
+		}
+		if err := r.deleteQuayRobot(ctx, federatedRobotShortName(plan.imageName, issuer, true)); err != nil {
+			return false, false, err
+		}
+	}
+
+	integrationSubjects := plan.integrationByIssuer[issuer]
+	if len(integrationSubjects) > 0 && plan.application != "" {
+		appRobot := federatedRobotShortName(applicationPullRobotScope(imageRepository.Namespace, plan.application), issuer, true)
+		if err := r.ensureFederatedRobot(ctx, appRobot, plan.imageName, false, integrationSubjects); err != nil {
+			return false, false, err
+		}
+		return true, true, nil
+	}
+	if plan.previousApp != "" && slices.Contains(plan.previous, issuer) {
+		if err := r.revokeApplicationPullRobot(ctx, imageRepository, plan.imageName, plan.previousApp, issuer); err != nil {
+			return false, false, err
+		}
+	}
+	return kept, false, nil
+}
+
+// revokePreviousApplication removes the application pull scope recorded before a
+// label change. The current label is applied by applyOIDCFederation.
+func (r *ImageRepositoryReconciler) revokePreviousApplication(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, plan oidcIssuerPlan) error {
+	if plan.previousApp == "" || plan.previousApp == plan.application {
+		return nil
+	}
+	for _, issuer := range plan.previous {
+		if err := r.revokeApplicationPullRobot(ctx, imageRepository, plan.imageName, plan.previousApp, issuer); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteRemovedIssuers deletes robots for issuers that were applied and are not
+// anymore. Removing an issuer deletes its application robot even when other
+// repositories in the application still exist.
+func (r *ImageRepositoryReconciler) deleteRemovedIssuers(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, plan oidcIssuerPlan, applied []string) error {
 	appliedSet := map[string]struct{}{}
 	for _, issuer := range applied {
 		appliedSet[issuer] = struct{}{}
 	}
-	for _, issuer := range previous {
-		if _, ok := appliedSet[issuer]; !ok && issuer != "" {
+	removed := make([]string, 0)
+	for _, issuer := range plan.previous {
+		_, stillApplied := appliedSet[issuer]
+		if !stillApplied && issuer != "" {
 			removed = append(removed, issuer)
 		}
 	}
-	if err := r.deleteIssuersRobots(ctx, imageRepository, imageName, application, removed); err != nil {
-		return err
-	}
+	return r.deleteIssuersForApplications(ctx, imageRepository, plan.imageName, plan.application, plan.previousApp, removed)
+}
 
+// deleteIssuersForApplications deletes the given issuers' robots for the current
+// application label and the previously recorded application. With no application
+// at all, it still deletes the repository push and pull robots.
+func (r *ImageRepositoryReconciler) deleteIssuersForApplications(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, imageName, application, previousApp string, issuers []string) error {
+	apps := uniqueNonEmpty(application, previousApp)
+	for _, app := range apps {
+		if err := r.deleteIssuersRobots(ctx, imageRepository, imageName, app, issuers); err != nil {
+			return err
+		}
+	}
+	if len(apps) == 0 {
+		if err := r.deleteIssuersRobots(ctx, imageRepository, imageName, "", issuers); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordOIDCStatus stores the issuers and application this reconcile applied.
+// An empty applied list clears oidc-issuers. An empty appliedApp clears oidc-application.
+func recordOIDCStatus(imageRepository *irv1alpha1.ImageRepository, applied []string, message, appliedApp string) {
 	if len(applied) == 0 {
 		imageRepository.Status.Credentials.OIDCIssuers = nil
 	} else {
 		imageRepository.Status.Credentials.OIDCIssuers = applied
 	}
 	imageRepository.Status.Credentials.OIDCMessage = message
-	return nil
+	imageRepository.Status.Credentials.OIDCApplication = appliedApp
 }
 
+// ensureFederatedRobot makes one robot's federation document and repository role
+// match subjects. Creation, the federation POST, and the permission PUT are skipped
+// when the robot already matches. Federation is written before the repository grant.
 func (r *ImageRepositoryReconciler) ensureFederatedRobot(ctx context.Context, shortName, imageName string, isWrite bool, subjects []renderedOIDCSubject) error {
 	log := ctrllog.FromContext(ctx).WithValues("RobotAccountName", shortName, "LoginName", quayRobotLoginName(r.QuayOrganization, shortName))
-	robot, err := r.QuayClient.CreateRobotAccount(r.QuayOrganization, shortName)
-	if err != nil {
-		log.Error(err, "failed to create federated robot account", l.Action, l.ActionAdd, l.Audit, "true")
-		return err
-	}
-	if robot == nil {
-		err := fmt.Errorf("unexpected response from Quay: federated robot account %s is nil", shortName)
-		log.Error(err, "nil federated robot account")
-		return err
-	}
-	// CreateRobotAccount already adopts an existing robot. Reconcile then overwrites
-	// permissions and federation to the desired state. The permission client turns
-	// the short name into the login name {org}+{shortName}.
-	if err := r.QuayClient.AddPermissionsForRepositoryToAccount(r.QuayOrganization, imageName, shortName, true, isWrite); err != nil {
-		log.Error(err, "failed to add permissions to federated robot account", l.Action, l.ActionUpdate, l.Audit, "true")
-		return err
-	}
 	entries, err := federationEntries(subjects)
 	if err != nil {
 		return err
 	}
-	if err := r.QuayClient.ReplaceRobotFederation(r.QuayOrganization, shortName, entries); err != nil {
-		log.Error(err, "failed to set robot federation", l.Action, l.ActionUpdate, l.Audit, "true")
+	existingRobot, err := r.QuayClient.GetRobotAccount(r.QuayOrganization, shortName)
+	if err != nil {
+		log.Error(err, "failed to get federated robot account", l.Action, l.ActionView)
 		return err
 	}
+	current, err := r.QuayClient.GetRobotFederation(r.QuayOrganization, shortName)
+	if err != nil {
+		return err
+	}
+	permissions, err := r.QuayClient.ListPermissionsForRepository(r.QuayOrganization, imageName)
+	if err != nil {
+		return err
+	}
+	federationOK := federationConfigsMatch(current, entries)
+	permissionOK := repositoryPermissionMatches(permissions, r.QuayOrganization, shortName, isWrite)
+	if existingRobot != nil && federationOK && permissionOK {
+		return nil
+	}
+
+	// Bind the desired subjects before granting repository access so a removed
+	// subject cannot inherit a new grant when the federation update fails.
+	if !federationOK {
+		if existingRobot == nil {
+			created, err := r.createFederatedRobot(ctx, shortName)
+			if err != nil {
+				return err
+			}
+			existingRobot = created
+		}
+		if err := r.QuayClient.ReplaceRobotFederation(r.QuayOrganization, shortName, entries); err != nil {
+			log.Error(err, "failed to set robot federation", l.Action, l.ActionUpdate, l.Audit, "true")
+			return err
+		}
+	}
+	if existingRobot == nil {
+		if _, err := r.createFederatedRobot(ctx, shortName); err != nil {
+			return err
+		}
+	}
+	if !permissionOK {
+		if err := r.QuayClient.AddPermissionsForRepositoryToAccount(r.QuayOrganization, imageName, shortName, true, isWrite); err != nil {
+			log.Error(err, "failed to add permissions to federated robot account", l.Action, l.ActionUpdate, l.Audit, "true")
+			return err
+		}
+	}
 	return nil
+}
+
+// createFederatedRobot creates the Quay robot and rejects a nil create response.
+func (r *ImageRepositoryReconciler) createFederatedRobot(ctx context.Context, shortName string) (*quay.RobotAccount, error) {
+	log := ctrllog.FromContext(ctx).WithValues("RobotAccountName", shortName, "LoginName", quayRobotLoginName(r.QuayOrganization, shortName))
+	robot, err := r.QuayClient.CreateRobotAccount(r.QuayOrganization, shortName)
+	if err != nil {
+		log.Error(err, "failed to create federated robot account", l.Action, l.ActionAdd, l.Audit, "true")
+		return nil, err
+	}
+	if robot == nil {
+		err := fmt.Errorf("unexpected response from Quay: federated robot account %s is nil", shortName)
+		log.Error(err, "nil federated robot account")
+		return nil, err
+	}
+	return robot, nil
 }
 
 // deleteIssuersRobots deletes the per-repository push and pull robots for each
@@ -411,6 +626,7 @@ func (r *ImageRepositoryReconciler) deleteIssuersRobots(ctx context.Context, ima
 	return nil
 }
 
+// deleteQuayRobot deletes a robot account. A robot Quay already reports as gone is success.
 func (r *ImageRepositoryReconciler) deleteQuayRobot(ctx context.Context, robotName string) error {
 	log := ctrllog.FromContext(ctx)
 	deleted, err := r.QuayClient.DeleteRobotAccount(r.QuayOrganization, robotName)
@@ -426,62 +642,283 @@ func (r *ImageRepositoryReconciler) deleteQuayRobot(ctx context.Context, robotNa
 
 // cleanupFederatedRobots deletes federated robots recorded on the ImageRepository.
 // Per-repository robots are kept when another ImageRepository uses the same Quay
-// repository. The application pull robot is deleted only when this is the last
-// ImageRepository for that application. Otherwise only this repository's read
-// grant is removed. Errors are logged and do not block finalizer removal.
-func (r *ImageRepositoryReconciler) cleanupFederatedRobots(ctx context.Context, imageRepository *irv1alpha1.ImageRepository) {
-	log := ctrllog.FromContext(ctx).WithName("FederatedRobotCleanup")
+// repository; their federation list is rewritten from the remaining repositories.
+// The application pull robot is deleted only when this is the last ImageRepository
+// for that application. Otherwise only this repository's read grant is removed.
+// Errors are returned so the finalizer stays until revocation succeeds.
+func (r *ImageRepositoryReconciler) cleanupFederatedRobots(ctx context.Context, imageRepository *irv1alpha1.ImageRepository) error {
 	issuers := imageRepository.Status.Credentials.OIDCIssuers
 	if len(issuers) == 0 {
-		return
+		return nil
 	}
-	imageName, imageURL := r.getQuayImageNameAndURL(imageRepository, r.IsOldGroup)
-	sharedRepository, err := r.ImageRepositoryForSameUrlExists(ctx, imageRepository, imageURL)
+	scope, err := r.federationCleanupScope(ctx, imageRepository)
 	if err != nil {
-		log.Error(err, "failed to check for another image repository; leaving federated robots in place")
-		return
-	}
-	application := imageRepository.Labels[ApplicationNameLabelName]
-	otherApplicationRepository := false
-	if application != "" {
-		otherApplicationRepository, err = r.otherImageRepositoryForApplication(ctx, imageRepository, application)
-		if err != nil {
-			log.Error(err, "failed to check for another application image repository; leaving federated robots in place")
-			return
-		}
+		return err
 	}
 
+	// Keep going after an issuer fails so one Quay error does not skip the rest.
+	// The finalizer stays until the last error is cleared on a later retry.
+	var cleanupErr error
 	for _, issuer := range issuers {
 		if issuer == "" {
 			continue
 		}
-		if !sharedRepository {
-			if _, err := r.QuayClient.DeleteRobotAccount(r.QuayOrganization, federatedRobotShortName(imageName, issuer, false)); err != nil {
-				log.Error(err, "failed to delete federated push robot account", l.Action, l.ActionDelete, l.Audit, "true")
-			}
-			if _, err := r.QuayClient.DeleteRobotAccount(r.QuayOrganization, federatedRobotShortName(imageName, issuer, true)); err != nil {
-				log.Error(err, "failed to delete federated pull robot account", l.Action, l.ActionDelete, l.Audit, "true")
-			}
-		}
-		if application == "" {
-			continue
-		}
-		appRobot := federatedRobotShortName(applicationPullRobotScope(imageRepository.Namespace, application), issuer, true)
-		if !otherApplicationRepository {
-			if _, err := r.QuayClient.DeleteRobotAccount(r.QuayOrganization, appRobot); err != nil {
-				log.Error(err, "failed to delete application pull robot account", l.Action, l.ActionDelete, l.Audit, "true")
-			}
-			continue
-		}
-		if sharedRepository {
-			continue
-		}
-		if err := r.QuayClient.RemovePermissionsForRepositoryFromAccount(r.QuayOrganization, imageName, appRobot, true); err != nil {
-			log.Error(err, "failed to remove application pull robot repository permission", "RobotAccountName", appRobot)
+		if err := r.cleanupIssuerRobots(ctx, imageRepository, scope, issuer); err != nil {
+			cleanupErr = err
 		}
 	}
+	return cleanupErr
 }
 
+// federationCleanupScope is the deletion context shared by every issuer on one ImageRepository.
+type federationCleanupScope struct {
+	imageName                  string
+	application                string
+	sharedRepository           bool
+	otherApplicationRepository bool
+}
+
+// federationCleanupScope resolves whether the Quay URL and the application are
+// shared with another ImageRepository. The application is the label, or
+// status.oidc-application when the label is already gone. A list error is
+// returned so cleanup does not guess.
+func (r *ImageRepositoryReconciler) federationCleanupScope(ctx context.Context, imageRepository *irv1alpha1.ImageRepository) (federationCleanupScope, error) {
+	log := ctrllog.FromContext(ctx).WithName("FederatedRobotCleanup")
+	imageName, imageURL := r.getQuayImageNameAndURL(imageRepository, r.IsOldGroup)
+	sharedRepository, err := r.ImageRepositoryForSameUrlExists(ctx, imageRepository, imageURL)
+	if err != nil {
+		log.Error(err, "failed to check for another image repository")
+		return federationCleanupScope{}, err
+	}
+	application := imageRepository.Labels[ApplicationNameLabelName]
+	if application == "" {
+		application = imageRepository.Status.Credentials.OIDCApplication
+	}
+	otherApplicationRepository := false
+	if application != "" {
+		otherApplicationRepository, err = r.otherImageRepositoryForApplication(ctx, imageRepository, application)
+		if err != nil {
+			log.Error(err, "failed to check for another application image repository")
+			return federationCleanupScope{}, err
+		}
+	}
+	return federationCleanupScope{
+		imageName:                  imageName,
+		application:                application,
+		sharedRepository:           sharedRepository,
+		otherApplicationRepository: otherApplicationRepository,
+	}, nil
+}
+
+// cleanupIssuerRobots refreshes or deletes this repository's robots, then deletes
+// or unlinks the application pull robot. Both steps run so the returned error is
+// the later failure when both fail.
+func (r *ImageRepositoryReconciler) cleanupIssuerRobots(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, scope federationCleanupScope, issuer string) error {
+	var cleanupErr error
+	if err := r.cleanupRepositoryRobots(ctx, imageRepository, scope, issuer); err != nil {
+		cleanupErr = err
+	}
+	if err := r.cleanupApplicationPullRobot(ctx, imageRepository, scope, issuer); err != nil {
+		cleanupErr = err
+	}
+	return cleanupErr
+}
+
+// cleanupRepositoryRobots rewrites federation from the remaining repositories when
+// the Quay URL is shared, and deletes the push and pull robots otherwise.
+func (r *ImageRepositoryReconciler) cleanupRepositoryRobots(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, scope federationCleanupScope, issuer string) error {
+	if scope.sharedRepository {
+		log := ctrllog.FromContext(ctx).WithName("FederatedRobotCleanup")
+		err := r.refreshSharedRepositoryFederation(ctx, imageRepository, scope.imageName, issuer)
+		if err != nil {
+			log.Error(err, "failed to refresh shared repository federation", l.Action, l.ActionUpdate, l.Audit, "true")
+		}
+		return err
+	}
+	var cleanupErr error
+	if err := r.deleteQuayRobot(ctx, federatedRobotShortName(scope.imageName, issuer, false)); err != nil {
+		cleanupErr = err
+	}
+	if err := r.deleteQuayRobot(ctx, federatedRobotShortName(scope.imageName, issuer, true)); err != nil {
+		cleanupErr = err
+	}
+	return cleanupErr
+}
+
+// cleanupApplicationPullRobot deletes the application robot when this is the last
+// repository for the application. A shared Quay URL keeps the grant. Otherwise
+// only this repository's read permission is removed.
+func (r *ImageRepositoryReconciler) cleanupApplicationPullRobot(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, scope federationCleanupScope, issuer string) error {
+	if scope.application == "" {
+		return nil
+	}
+	appRobot := federatedRobotShortName(applicationPullRobotScope(imageRepository.Namespace, scope.application), issuer, true)
+	if !scope.otherApplicationRepository {
+		return r.deleteQuayRobot(ctx, appRobot)
+	}
+	if scope.sharedRepository {
+		return nil
+	}
+	log := ctrllog.FromContext(ctx).WithName("FederatedRobotCleanup")
+	err := r.QuayClient.RemovePermissionsForRepositoryFromAccount(r.QuayOrganization, scope.imageName, appRobot, true)
+	if err != nil {
+		log.Error(err, "failed to remove application pull robot repository permission", "RobotAccountName", appRobot)
+	}
+	return err
+}
+
+// refreshSharedRepositoryFederation replaces the push and pull federation documents
+// for one issuer with the component subjects of the ImageRepositories that still
+// use this Quay URL. The repository being deleted contributes no subjects.
+func (r *ImageRepositoryReconciler) refreshSharedRepositoryFederation(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, imageName, issuer string) error {
+	subjects, err := r.componentSubjectsForImage(ctx, imageRepository, imageName, r.oidcIdentities(), nil)
+	if err != nil {
+		return err
+	}
+	var issuerSubjects []renderedOIDCSubject
+	for _, subject := range subjects {
+		if subject.Issuer == issuer {
+			issuerSubjects = append(issuerSubjects, subject)
+		}
+	}
+	entries, err := federationEntries(issuerSubjects)
+	if err != nil {
+		return err
+	}
+	if err := r.QuayClient.ReplaceRobotFederation(r.QuayOrganization, federatedRobotShortName(imageName, issuer, false), entries); err != nil {
+		return err
+	}
+	return r.QuayClient.ReplaceRobotFederation(r.QuayOrganization, federatedRobotShortName(imageName, issuer, true), entries)
+}
+
+// revokeApplicationPullRobot deletes the application robot when no other repository
+// in the application remains, and otherwise removes only this repository's permission.
+// A nil client is a no-op.
+func (r *ImageRepositoryReconciler) revokeApplicationPullRobot(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, imageName, application, issuer string) error {
+	if application == "" || issuer == "" || r.Client == nil {
+		return nil
+	}
+	appRobot := federatedRobotShortName(applicationPullRobotScope(imageRepository.Namespace, application), issuer, true)
+	other, err := r.otherImageRepositoryForApplication(ctx, imageRepository, application)
+	if err != nil {
+		return err
+	}
+	if !other {
+		return r.deleteQuayRobot(ctx, appRobot)
+	}
+	return r.QuayClient.RemovePermissionsForRepositoryFromAccount(r.QuayOrganization, imageName, appRobot, true)
+}
+
+// componentSubjectsForImage appends component subjects from other ImageRepositories
+// in the namespace that resolve to the same Quay repository, in both API groups.
+// Integration subjects are not copied. A nil client returns own unchanged.
+func (r *ImageRepositoryReconciler) componentSubjectsForImage(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, imageName string, identities []OIDCIdentity, own []renderedOIDCSubject) ([]renderedOIDCSubject, error) {
+	merged := append([]renderedOIDCSubject(nil), own...)
+	if r.Client == nil || len(identities) == 0 {
+		return merged, nil
+	}
+	_, imageURL := r.getQuayImageNameAndURL(imageRepository, r.IsOldGroup)
+	appendFrom := func(other *irv1alpha1.ImageRepository, isOldGroup bool) error {
+		if other.Name == imageRepository.Name && other.Namespace == imageRepository.Namespace && isOldGroup == r.IsOldGroup {
+			return nil
+		}
+		otherName, otherURL := r.getQuayImageNameAndURL(other, isOldGroup)
+		if otherURL != imageURL && otherName != imageName {
+			return nil
+		}
+		serviceAccount := ""
+		if isComponentLinked(other, isOldGroup) {
+			serviceAccount = getComponentSaName(componentNameFromImageRepository(other, isOldGroup))
+		}
+		application := other.Labels[ApplicationNameLabelName]
+		componentSubjects, _, _, err := renderOIDCSubjects(identities, other.Namespace, serviceAccount, application)
+		if err != nil {
+			return err
+		}
+		merged = append(merged, componentSubjects...)
+		return nil
+	}
+
+	list := &irv1alpha1.ImageRepositoryList{}
+	if err := r.Client.List(ctx, list, &client.ListOptions{Namespace: imageRepository.Namespace}); err != nil {
+		return nil, err
+	}
+	for i := range list.Items {
+		if err := appendFrom(&list.Items[i], false); err != nil {
+			return nil, err
+		}
+	}
+	oldList := &imagerepositoryv1alpha1.ImageRepositoryList{}
+	if err := r.Client.List(ctx, oldList, &client.ListOptions{Namespace: imageRepository.Namespace}); err != nil {
+		return nil, err
+	}
+	for i := range oldList.Items {
+		converted := convertAppstudioToKonflux(&oldList.Items[i])
+		if converted == nil {
+			continue
+		}
+		if err := appendFrom(converted, true); err != nil {
+			return nil, err
+		}
+	}
+	return merged, nil
+}
+
+// federationConfigsMatch reports whether the stored document has the same issuer,
+// subject, and audience list as desired. Extra stored entries do not match.
+func federationConfigsMatch(current, desired []quay.RobotFederationConfig) bool {
+	if len(current) != len(desired) {
+		return false
+	}
+	currentByKey := map[string][]string{}
+	for _, entry := range current {
+		currentByKey[entry.Issuer+"\n"+entry.Subject] = entry.Audiences
+	}
+	for _, entry := range desired {
+		audiences, ok := currentByKey[entry.Issuer+"\n"+entry.Subject]
+		if !ok || !slices.Equal(audiences, entry.Audiences) {
+			return false
+		}
+	}
+	return true
+}
+
+// repositoryPermissionMatches reports whether the robot already has the requested
+// role on the repository. Quay may key the account by login name or by short name.
+func repositoryPermissionMatches(permissions map[string]quay.UserAccount, organization, shortName string, isWrite bool) bool {
+	want := "read"
+	if isWrite {
+		want = "write"
+	}
+	login := quayRobotLoginName(organization, shortName)
+	for _, key := range []string{login, shortName} {
+		account, ok := permissions[key]
+		if ok && account.Role == want {
+			return true
+		}
+	}
+	return false
+}
+
+// uniqueNonEmpty returns values in order, dropping empty strings and duplicates.
+func uniqueNonEmpty(values ...string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
+}
+
+// otherImageRepositoryForApplication reports whether another ImageRepository in the
+// namespace, in either API group, carries the application label. This repository is skipped.
 func (r *ImageRepositoryReconciler) otherImageRepositoryForApplication(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, application string) (bool, error) {
 	list := &irv1alpha1.ImageRepositoryList{}
 	if err := r.Client.List(ctx, list, &client.ListOptions{Namespace: imageRepository.Namespace}); err != nil {
@@ -515,6 +952,8 @@ func (r *ImageRepositoryReconciler) otherImageRepositoryForApplication(ctx conte
 	return false, nil
 }
 
+// componentNameFromImageRepository returns the component label for the API group
+// the repository was read from.
 func componentNameFromImageRepository(imageRepository *irv1alpha1.ImageRepository, isOldGroup bool) string {
 	if isOldGroup {
 		return imageRepository.Labels[ComponentNameLabelNameOldModel]
@@ -522,6 +961,9 @@ func componentNameFromImageRepository(imageRepository *irv1alpha1.ImageRepositor
 	return imageRepository.Labels[ComponentNameLabelName]
 }
 
+// renderOIDCSubjects renders component and integration subjects for one repository.
+// A missing template key is skipped and recorded in the returned message.
+// Any other template error is returned.
 func renderOIDCSubjects(identities []OIDCIdentity, namespace, serviceAccount, application string) ([]renderedOIDCSubject, []renderedOIDCSubject, string, error) {
 	var componentSubjects []renderedOIDCSubject
 	var integrationSubjects []renderedOIDCSubject
@@ -576,6 +1018,7 @@ func renderOIDCSubjects(identities []OIDCIdentity, namespace, serviceAccount, ap
 	return componentSubjects, integrationSubjects, strings.Join(messages, "; "), nil
 }
 
+// renderOIDCTemplate executes a template with missingkey=error.
 func renderOIDCTemplate(name, text string, data map[string]string) (string, error) {
 	tmpl, err := template.New(name).Option("missingkey=error").Parse(text)
 	if err != nil {
@@ -588,10 +1031,12 @@ func renderOIDCTemplate(name, text string, data map[string]string) (string, erro
 	return buf.String(), nil
 }
 
+// isMissingTemplateKey reports the text/template error for a data key that was not set.
 func isMissingTemplateKey(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "map has no entry for key")
 }
 
+// groupOIDCSubjects groups rendered subjects by issuer and keeps their order.
 func groupOIDCSubjects(subjects []renderedOIDCSubject) map[string][]renderedOIDCSubject {
 	grouped := map[string][]renderedOIDCSubject{}
 	for _, subject := range subjects {
@@ -600,6 +1045,9 @@ func groupOIDCSubjects(subjects []renderedOIDCSubject) map[string][]renderedOIDC
 	return grouped
 }
 
+// federationEntries converts subjects into the Quay federation document.
+// Entries are sorted by issuer and subject. The same issuer and subject with
+// different audiences is an error. Identical duplicates are collapsed.
 func federationEntries(subjects []renderedOIDCSubject) ([]quay.RobotFederationConfig, error) {
 	sorted := append([]renderedOIDCSubject(nil), subjects...)
 	slices.SortFunc(sorted, func(a, b renderedOIDCSubject) int {
@@ -628,6 +1076,7 @@ func federationEntries(subjects []renderedOIDCSubject) ([]quay.RobotFederationCo
 	return entries, nil
 }
 
+// sortedKeys returns the keys of set in lexicographic order so Quay writes are stable.
 func sortedKeys(set map[string]struct{}) []string {
 	keys := make([]string, 0, len(set))
 	for key := range set {
