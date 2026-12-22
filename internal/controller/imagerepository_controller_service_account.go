@@ -30,20 +30,14 @@ import (
 	l "github.com/konflux-ci/image-controller/pkg/logs"
 )
 
-// linkSecretToServiceAccount ensures that the given secret is linked with the provided service account,
-// add also to ImagePullSecrets if requested
-func (r *ImageRepositoryReconciler) linkSecretToServiceAccount(ctx context.Context, saName, secretNameToAdd, namespace string, addImagePullSecret, notFoundOk bool) error {
+// linkSecretToServiceAccount ensures that the given secret is linked with the provided service account.
+func (r *ImageRepositoryReconciler) linkSecretToServiceAccount(ctx context.Context, saName, secretNameToAdd, namespace string) error {
 	log := ctrllog.FromContext(ctx).WithValues("ServiceAccountName", saName, "SecretName", secretNameToAdd)
 
 	serviceAccount := &corev1.ServiceAccount{}
 	err := r.Client.Get(ctx, types.NamespacedName{Name: saName, Namespace: namespace}, serviceAccount)
 	if err != nil {
 		if errors.IsNotFound(err) {
-			if notFoundOk {
-				log.Info("ServiceAccount not found", "ServiceAccountName", saName)
-				return nil
-			}
-
 			log.Error(err, "service account doesn't exist yet", l.Action, l.ActionView)
 			return err
 		}
@@ -62,22 +56,6 @@ func (r *ImageRepositoryReconciler) linkSecretToServiceAccount(ctx context.Conte
 	}
 	if !secretLinked {
 		serviceAccount.Secrets = append(serviceAccount.Secrets, corev1.ObjectReference{Name: secretNameToAdd})
-		shouldUpdateServiceAccount = true
-	}
-
-	secretLinked = false
-	if addImagePullSecret {
-		for _, serviceAccountSecret := range serviceAccount.ImagePullSecrets {
-			if serviceAccountSecret.Name == secretNameToAdd {
-				secretLinked = true
-				break
-			}
-		}
-	} else {
-		secretLinked = true
-	}
-	if !secretLinked {
-		serviceAccount.ImagePullSecrets = append(serviceAccount.ImagePullSecrets, corev1.LocalObjectReference{Name: secretNameToAdd})
 		shouldUpdateServiceAccount = true
 	}
 
@@ -253,7 +231,7 @@ func (r *ImageRepositoryReconciler) VerifyAndFixSecretsLinking(ctx context.Conte
 
 	if isComponentLinked(imageRepository, r.IsOldGroup) && !r.longLivedRobotSecretsDisabled() {
 		// link secret to component service account if isn't linked already
-		if err := r.linkSecretToServiceAccount(ctx, componentSaName, pushSecretName, imageRepository.Namespace, false, false); err != nil {
+		if err := r.linkSecretToServiceAccount(ctx, componentSaName, pushSecretName, imageRepository.Namespace); err != nil {
 			log.Error(err, "failed to link secret to component service account", "saName", componentSaName, "SecretName", pushSecretName, l.Action, l.ActionUpdate)
 			return err
 		}
@@ -265,7 +243,7 @@ func (r *ImageRepositoryReconciler) VerifyAndFixSecretsLinking(ctx context.Conte
 		}
 	}
 	if isComponentLinked(imageRepository, r.IsOldGroup) {
-		if err := r.linkSecretToServiceAccount(ctx, componentSaName, namespacePullSecretName, imageRepository.Namespace, false, false); err != nil {
+		if err := r.linkSecretToServiceAccount(ctx, componentSaName, namespacePullSecretName, imageRepository.Namespace); err != nil {
 			log.Error(err, "failed to link namespace pull secret to component service account", "saName", componentSaName, "SecretName", namespacePullSecretName, l.Action, l.ActionUpdate)
 			return err
 		}

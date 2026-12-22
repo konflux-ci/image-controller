@@ -203,6 +203,7 @@ func TestRegenerateRobotAccountToken(t *testing.T) {
 	}
 	if robotAccount == nil {
 		t.Fatal("Updated robot account should not be nil")
+		return
 	}
 	if robotAccount.Token == "" {
 		t.Fatal("Token must be updated")
@@ -222,6 +223,7 @@ func TestCreateNotification(t *testing.T) {
 	}
 	if quayNotification == nil {
 		t.Fatal("Notification should not be nil")
+		return
 	}
 	if quayNotification.UUID == "" {
 		t.Fatal("Notification UUID should not be empty")
@@ -290,6 +292,7 @@ func TestUpdateNotification(t *testing.T) {
 	}
 	if updatedNotification == nil {
 		t.Fatal("Notification should not be nil")
+		return
 	}
 	if updatedNotification.UUID == "" {
 		t.Fatal("Notification UUID should not be empty")
