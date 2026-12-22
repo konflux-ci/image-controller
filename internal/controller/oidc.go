@@ -334,17 +334,50 @@ func (r *ImageRepositoryReconciler) reconcileOIDCFederation(ctx context.Context,
 	return nil
 }
 
-// oidcIssuerPlan is the federation desired for one ImageRepository.
-// Issuers includes previously applied issuers so a removed role can be revoked.
+// oidcIssuerPlan is the federation this reconcile wants for one ImageRepository.
+// It is computed once. Later steps apply it, revoke the previous application,
+// and delete issuers that disappeared. They do not render templates or list
+// sibling repositories again.
 type oidcIssuerPlan struct {
-	imageName           string
-	application         string
-	previous            []string
-	previousApp         string
-	message             string
-	componentByIssuer   map[string][]renderedOIDCSubject
+	// imageName is the Quay repository path, such as tenant/component.
+	// Push and pull robot names are a hash of this path and the issuer, and
+	// permission calls use the same path. The ImageRepository object name is not the path.
+	imageName string
+	// application is the current appstudio.redhat.com/application label.
+	// It names the application pull robot. An empty label means this reconcile
+	// has no application scope. deleteRemovedIssuers also uses it so a removed
+	// issuer deletes that application robot.
+	application string
+	// previous is status.credentials.oidc-issuers from before this reconcile.
+	// Issuers that were applied and now have no subjects must still be visited,
+	// or their robots would be left in place. revokePreviousApplication walks
+	// this list, and deleteRemovedIssuers compares it with the issuers that were kept.
+	previous []string
+	// previousApp is status.credentials.oidc-application from before this reconcile.
+	// The application label can change, and this is the scope to revoke. Issuer
+	// deletion also uses it so the robot for the old application is deleted along
+	// with the current one.
+	previousApp string
+	// message is skipped-template text from rendering, such as a missing component
+	// service account. It is written to status.credentials.oidc-message and does
+	// not affect Quay calls.
+	message string
+	// componentByIssuer holds build subjects grouped by issuer, including subjects
+	// from other ImageRepositories on the same Quay URL. A non-empty list is the
+	// push and pull federation for that issuer. An empty list for an issuer in
+	// previous means those two repository robots are deleted. Merging siblings
+	// stops one repository from replacing the other's build identity.
+	componentByIssuer map[string][]renderedOIDCSubject
+	// integrationByIssuer holds integration-test subjects for this repository's
+	// application only. A non-empty list together with application is the read-only
+	// federation for the application pull robot. The application robot is shared
+	// by the application label, not by the Quay URL.
 	integrationByIssuer map[string][]renderedOIDCSubject
-	issuers             []string
+	// issuers is the sorted union of component issuers, integration issuers, and
+	// previous. The apply loop walks this once. A previous issuer with no subjects
+	// is still included, so its robots are deleted. Sorting keeps the Quay call
+	// order stable across reconciles.
+	issuers []string
 }
 
 // clearRecordedFederation deletes robots recorded for a repository whose identities
