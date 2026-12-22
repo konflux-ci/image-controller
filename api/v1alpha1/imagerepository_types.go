@@ -168,7 +168,7 @@ type CredentialsStatus struct {
 	// Holds name of the quay robot account with real (pull only) permissions from the generated repository.
 	PullRobotAccountName string `json:"pull-robot-account,omitempty"`
 
-	// OIDCIssuers lists the issuer URLs whose federated robots were applied for this repository.
+	// OIDCIssuers lists the issuer URLs whose federated robots this repository last applied.
 	// Federated robot short names are computed from these issuers and are not stored here.
 	// push-robot-account and pull-robot-account keep the random-suffix robots that back long-lived secrets.
 	OIDCIssuers []string `json:"oidc-issuers,omitempty"`
@@ -178,7 +178,6 @@ type CredentialsStatus struct {
 	OIDCMessage string `json:"oidc-message,omitempty"`
 
 	// OIDCApplication is the application label used when application pull robots were last applied.
-	// Reconciliation uses it to revoke the previous application scope after a relabel.
 	OIDCApplication string `json:"oidc-application,omitempty"`
 }
 

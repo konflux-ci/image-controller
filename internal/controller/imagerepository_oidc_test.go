@@ -432,6 +432,28 @@ func (s *oidcQuaySpy) install() {
 		s.mu.Unlock()
 		return true, nil
 	}
+	quay.ListPermissionsForRepositoryFunc = func(organization, imageRepository string) (map[string]quay.UserAccount, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		permissions := map[string]quay.UserAccount{}
+		for _, permission := range s.permissions {
+			role := "read"
+			if permission.write {
+				role = "write"
+			}
+			permissions[permission.account] = quay.UserAccount{Name: permission.account, IsRobot: true, Role: role}
+		}
+		return permissions, nil
+	}
+	quay.GetAllRobotAccountsFunc = func(organization string) ([]quay.RobotAccount, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		robots := make([]quay.RobotAccount, 0, len(s.created))
+		for _, name := range s.created {
+			robots = append(robots, quay.RobotAccount{Name: name})
+		}
+		return robots, nil
+	}
 	quay.AddPermissionsForRepositoryToAccountFunc = func(organization, imageRepository, accountName string, isRobot, isWrite bool) error {
 		s.mu.Lock()
 		s.permissions = append(s.permissions, oidcPermission{account: accountName, write: isWrite})

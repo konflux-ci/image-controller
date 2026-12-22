@@ -137,11 +137,10 @@ spec:
                   oidc-application:
                     description: |-
                       OIDCApplication is the application label used when application pull robots were last applied.
-                      Reconciliation uses it to revoke the previous application scope after a relabel.
                     type: string
                   oidc-issuers:
                     description: |-
-                      OIDCIssuers lists the issuer URLs whose federated robots were applied for this repository.
+                      OIDCIssuers lists the issuer URLs whose federated robots this repository last applied.
                       Federated robot short names are computed from these issuers and are not stored here.
                       push-robot-account and pull-robot-account keep the random-suffix robots that back long-lived secrets.
                     items:

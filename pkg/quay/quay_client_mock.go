@@ -52,6 +52,7 @@ var (
 	EnsureTeamFunc                                func(organization, teamName string) ([]Member, error)
 	GetTeamMembersFunc                            func(organization, teamName string) ([]Member, error)
 	RegenerateRobotAccountTokenFunc               func(organization string, robotName string) (*RobotAccount, error)
+	GetAllRobotAccountsFunc                       func(organization string) ([]RobotAccount, error)
 	GetNotificationsFunc                          func(organization, repository string) ([]Notification, error)
 	CreateNotificationFunc                        func(organization, repository string, notification Notification) (*Notification, error)
 	UpdateNotificationFunc                        func(organization, repository string, notificationUuid string, notification Notification) (*Notification, error)
@@ -84,6 +85,7 @@ func ResetTestQuayClient() {
 	EnsureTeamFunc = func(organization, teamName string) ([]Member, error) { return []Member{}, nil }
 	GetTeamMembersFunc = func(organization, teamName string) ([]Member, error) { return []Member{}, nil }
 	RegenerateRobotAccountTokenFunc = func(organization, robotName string) (*RobotAccount, error) { return &RobotAccount{}, nil }
+	GetAllRobotAccountsFunc = func(organization string) ([]RobotAccount, error) { return nil, nil }
 	GetNotificationsFunc = func(organization, repository string) ([]Notification, error) { return []Notification{}, nil }
 	CreateNotificationFunc = func(organization, repository string, notification Notification) (*Notification, error) {
 		return &Notification{}, nil
@@ -202,6 +204,11 @@ func ResetTestQuayClientToFails() {
 		Fail("RegenerateRobotAccountToken invoked")
 		return nil, nil
 	}
+	GetAllRobotAccountsFunc = func(organization string) ([]RobotAccount, error) {
+		defer GinkgoRecover()
+		Fail("GetAllRobotAccounts invoked")
+		return nil, nil
+	}
 	GetNotificationsFunc = func(organization, repository string) ([]Notification, error) {
 		defer GinkgoRecover()
 		Fail("GetNotificationsFunc invoked")
@@ -291,7 +298,10 @@ func (c TestQuayClient) GetAllRepositories(organization string) ([]Repository, e
 	return nil, nil
 }
 func (c TestQuayClient) GetAllRobotAccounts(organization string) ([]RobotAccount, error) {
-	return nil, nil
+	if GetAllRobotAccountsFunc == nil {
+		return nil, nil
+	}
+	return GetAllRobotAccountsFunc(organization)
 }
 func (TestQuayClient) DeleteTag(organization string, repository string, tag string) (bool, error) {
 	return true, nil
