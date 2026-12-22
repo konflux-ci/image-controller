@@ -137,7 +137,8 @@ func LoadOIDCIdentities(path string) ([]OIDCIdentity, error) {
 		return nil, nil
 	}
 	// The path is the operator flag, not request input.
-	data, err := os.ReadFile(path) //nolint:gosec // operator config path
+	// #nosec G304 -- operator config path from --oidc-identities-file, not request input
+	data, err := os.ReadFile(path) //nolint:gosec
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
