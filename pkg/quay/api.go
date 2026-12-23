@@ -94,8 +94,10 @@ type NotificationEventConfig struct {
 }
 
 // RobotFederationConfig is one exact OIDC subject trusted by a robot.
-// Audiences are always sent. api_scopes is intentionally absent: registry
+// Audiences are always sent. The controller never sends api_scopes: registry
 // push and pull federation is not the Quay management API exchange path.
+// A stored api_scopes list is read so a management-API binding is not treated
+// as already compliant.
 type RobotFederationConfig struct {
 	// ID is the Quay binding id. Send it back on replace so Quay keeps the
 	// existing binding. Empty for a new subject.
@@ -106,4 +108,8 @@ type RobotFederationConfig struct {
 	Subject string `json:"subject"`
 	// Audiences are the OIDC aud values Quay must accept. Never omit this field.
 	Audiences []string `json:"audiences"`
+	// APIScopes is Quay's management API scope list. Empty on every request
+	// this controller sends. A non-empty stored value means the binding is broader
+	// than the registry-only policy.
+	APIScopes []string `json:"api_scopes,omitempty"`
 }

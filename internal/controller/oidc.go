@@ -29,6 +29,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
 	irv1alpha1 "github.com/konflux-ci/image-controller/api/konflux/v1alpha1"
@@ -287,12 +288,20 @@ type parsedFederatedRobot struct {
 	scopeHash  string
 }
 
-// parseFederatedRobotName accepts a short name or an org+short login name.
-func parseFederatedRobotName(name string) (parsedFederatedRobot, bool) {
+// parseFederatedRobotName accepts a robot short name or this organization's org+short
+// login name. A user account is ignored. A login whose organization is not
+// organization is ignored, so a foreign principal cannot select a robot here.
+func parseFederatedRobotName(organization, name string, isRobot bool) (parsedFederatedRobot, bool) {
+	if !isRobot || organization == "" || name == "" {
+		return parsedFederatedRobot{}, false
+	}
 	shortName := name
-	plus := strings.LastIndex(shortName, "+")
+	plus := strings.LastIndex(name, "+")
 	if plus >= 0 {
-		shortName = shortName[plus+1:]
+		if name[:plus] != organization {
+			return parsedFederatedRobot{}, false
+		}
+		shortName = name[plus+1:]
 	}
 	body := strings.TrimSuffix(shortName, "_pull")
 	if len(body) != 32 || !strings.HasPrefix(body, "k") || body[11] != '_' {
@@ -365,18 +374,14 @@ func (r *ImageRepositoryReconciler) reconcileOIDCFederation(ctx context.Context,
 	}
 
 	var plan oidcIssuerPlan
-	applied := []string{}
-	appliedApp := ""
 	if len(identities) > 0 {
 		plan, err = r.desiredOIDCFederation(ctx, imageRepository, imageName, application, identities)
 		if err != nil {
 			return err
 		}
-		applied, appliedApp, err = r.applyOIDCFederation(ctx, imageRepository, plan)
-		if err != nil {
-			return err
-		}
 	}
+	// Revoke before provisioning. A failed replacement must not leave a removed
+	// issuer or application grant in place until the next successful ensure.
 	if err := r.revokeUnmatchedFederatedRobots(ctx, imageRepository, scopes, plan, false); err != nil {
 		return err
 	}
@@ -385,6 +390,10 @@ func (r *ImageRepositoryReconciler) reconcileOIDCFederation(ctx context.Context,
 		imageRepository.Status.Credentials.OIDCMessage = ""
 		imageRepository.Status.Credentials.OIDCApplication = ""
 		return nil
+	}
+	applied, appliedApp, err := r.applyOIDCFederation(ctx, imageRepository, plan)
+	if err != nil {
+		return err
 	}
 	recordOIDCStatus(imageRepository, applied, plan.message, appliedApp)
 	return nil
@@ -595,7 +604,7 @@ func recordFederationScope(scopes *federationScopes, imageRepository *irv1alpha1
 // Quay failure does not skip later robots. The caller returns that error.
 func (r *ImageRepositoryReconciler) revokeUnmatchedFederatedRobots(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, scopes federationScopes, plan oidcIssuerPlan, continueOnError bool) error {
 	componentIssuers := issuerHashes(plan.componentByIssuer)
-	integrationIssuers, err := r.integrationIssuerHashes(scopes, plan)
+	integrationGrants, err := r.integrationGrantKeys(scopes, plan)
 	if err != nil {
 		return err
 	}
@@ -614,7 +623,7 @@ func (r *ImageRepositoryReconciler) revokeUnmatchedFederatedRobots(ctx context.C
 
 	var revokeErr error
 	for _, robot := range grants {
-		err = r.revokeUnmatchedFederatedRobot(ctx, scopes, robot, componentIssuers, integrationIssuers, configured, continueOnError && scopes.sharedPath, remaining)
+		err = r.revokeUnmatchedFederatedRobot(ctx, scopes, robot, componentIssuers, integrationGrants, configured, continueOnError && scopes.sharedPath, remaining)
 		if err == nil {
 			continue
 		}
@@ -623,20 +632,13 @@ func (r *ImageRepositoryReconciler) revokeUnmatchedFederatedRobots(ctx context.C
 		}
 		revokeErr = err
 	}
-	err = r.deleteUnmatchedOrganizationRobots(ctx, scopes, componentIssuers, configured, continueOnError && scopes.sharedPath, continueOnError)
-	if err != nil && !continueOnError {
-		return err
-	}
-	if err != nil {
-		revokeErr = err
-	}
 	return revokeErr
 }
 
 // revokeUnmatchedFederatedRobot applies the keep, unlink, or delete decision for one grant.
 // keepSharedRepositoryRobots rewrites a shared Quay path's repository robots from the
 // ImageRepositories that remain, instead of deleting the account.
-func (r *ImageRepositoryReconciler) revokeUnmatchedFederatedRobot(ctx context.Context, scopes federationScopes, robot parsedFederatedRobot, componentIssuers, integrationIssuers, configured map[string]struct{}, keepSharedRepositoryRobots bool, remaining []renderedOIDCSubject) error {
+func (r *ImageRepositoryReconciler) revokeUnmatchedFederatedRobot(ctx context.Context, scopes federationScopes, robot parsedFederatedRobot, componentIssuers, integrationGrants, configured map[string]struct{}, keepSharedRepositoryRobots bool, remaining []renderedOIDCSubject) error {
 	if robot.scopeHash == scopes.imageScope {
 		if keepSharedRepositoryRobots {
 			return r.refreshObservedRepositoryRobot(robot, remaining)
@@ -646,32 +648,29 @@ func (r *ImageRepositoryReconciler) revokeUnmatchedFederatedRobot(ctx context.Co
 		}
 		return r.deleteQuayRobot(ctx, robot.shortName)
 	}
-	if applicationGrantWanted(scopes, robot, integrationIssuers) {
+	if applicationGrantWanted(robot, integrationGrants) {
 		return nil
 	}
 	if _, liveApplication := scopes.namespaceApplicationScopes[robot.scopeHash]; liveApplication {
-		if _, issuerConfigured := configured[robot.issuerHash]; issuerConfigured {
-			return r.removeFederatedRepositoryPermission(ctx, scopes.imageName, robot.shortName)
+		if _, issuerConfigured := configured[robot.issuerHash]; !issuerConfigured {
+			return r.deleteQuayRobot(ctx, robot.shortName)
 		}
 	}
 	if _, otherPath := scopes.namespaceImageScopes[robot.scopeHash]; otherPath {
 		return r.removeFederatedRepositoryPermission(ctx, scopes.imageName, robot.shortName)
 	}
-	return r.deleteQuayRobot(ctx, robot.shortName)
+	// The scope hash was not computed for this namespace. Drop only this
+	// repository's grant. Deleting the account can remove a robot that another
+	// namespace still uses.
+	return r.removeFederatedRepositoryPermission(ctx, scopes.imageName, robot.shortName)
 }
 
-// applicationGrantWanted reports whether an application pull grant on this Quay
-// path is still produced for a live application on the same path.
-func applicationGrantWanted(scopes federationScopes, robot parsedFederatedRobot, integrationIssuers map[string]struct{}) bool {
-	if _, ok := integrationIssuers[robot.issuerHash]; !ok {
-		return false
-	}
-	for _, application := range scopes.pathApplications {
-		if robot.scopeHash == oidcScopeHash(applicationPullRobotScope(scopes.namespace, application)) {
-			return true
-		}
-	}
-	return false
+// applicationGrantWanted reports whether this robot's application and issuer are
+// still rendered together. An issuer rendered for a different application on the
+// same path does not keep this application grant.
+func applicationGrantWanted(robot parsedFederatedRobot, integrationGrants map[string]struct{}) bool {
+	_, ok := integrationGrants[robot.scopeHash+"\n"+robot.issuerHash]
+	return ok
 }
 
 // refreshObservedRepositoryRobot rewrites one shared repository robot from the
@@ -700,73 +699,24 @@ func (r *ImageRepositoryReconciler) removeFederatedRepositoryPermission(ctx cont
 	return err
 }
 
-// deleteUnmatchedOrganizationRobots deletes federated robots that no longer have
-// a grant on this repository. A repository robot is deleted when its issuer hash
-// is not in the component subjects for this path. An application robot is deleted
-// when its issuer is no longer configured. Robots for other namespaces are left
-// in place, because their scope hash is not one of this namespace's live hashes.
-func (r *ImageRepositoryReconciler) deleteUnmatchedOrganizationRobots(ctx context.Context, scopes federationScopes, componentIssuers, configured map[string]struct{}, keepSharedRepositoryRobots, continueOnError bool) error {
-	robots, err := r.federatedOrganizationRobots()
-	if err != nil {
-		return err
-	}
-	var deleteErr error
-	for _, robot := range robots {
-		deleteRobot := false
-		if robot.scopeHash == scopes.imageScope {
-			_, keep := componentIssuers[robot.issuerHash]
-			if !keep && !keepSharedRepositoryRobots {
-				deleteRobot = true
-			}
-		} else if _, liveApplication := scopes.namespaceApplicationScopes[robot.scopeHash]; liveApplication {
-			if _, issuerConfigured := configured[robot.issuerHash]; !issuerConfigured {
-				deleteRobot = true
-			}
-		}
-		if !deleteRobot {
-			continue
-		}
-		err = r.deleteQuayRobot(ctx, robot.shortName)
-		if err == nil {
-			continue
-		}
-		if !continueOnError {
-			return err
-		}
-		deleteErr = err
-	}
-	return deleteErr
-}
-
 // federatedRepositoryGrants returns federated robots that hold a grant on the Quay path.
-// Accounts that do not match the federated name pattern are ignored.
+// User accounts, other organizations, and names that do not match the federated
+// robot pattern are ignored. The organization robot list is not used: it returns
+// long-lived robot tokens.
 func (r *ImageRepositoryReconciler) federatedRepositoryGrants(imageName string) ([]parsedFederatedRobot, error) {
 	permissions, err := r.QuayClient.ListPermissionsForRepository(r.QuayOrganization, imageName)
 	if err != nil {
 		return nil, err
 	}
-	return parsedFederatedRobots(permissions), nil
-}
-
-// federatedOrganizationRobots returns every federated robot in the Quay organization.
-func (r *ImageRepositoryReconciler) federatedOrganizationRobots() ([]parsedFederatedRobot, error) {
-	accounts, err := r.QuayClient.GetAllRobotAccounts(r.QuayOrganization)
-	if err != nil {
-		return nil, err
-	}
-	names := map[string]quay.UserAccount{}
-	for _, account := range accounts {
-		names[account.Name] = quay.UserAccount{Name: account.Name, IsRobot: true}
-	}
-	return parsedFederatedRobots(names), nil
+	return parsedFederatedRobots(r.QuayOrganization, permissions), nil
 }
 
 // parsedFederatedRobots keeps names that match the federated robot pattern, in name order.
-func parsedFederatedRobots(accounts map[string]quay.UserAccount) []parsedFederatedRobot {
+func parsedFederatedRobots(organization string, accounts map[string]quay.UserAccount) []parsedFederatedRobot {
 	robots := []parsedFederatedRobot{}
 	seen := map[string]struct{}{}
-	for name := range accounts {
-		robot, ok := parseFederatedRobotName(name)
+	for name, account := range accounts {
+		robot, ok := parseFederatedRobotName(organization, name, account.IsRobot)
 		if !ok {
 			continue
 		}
@@ -806,10 +756,31 @@ func configuredIssuerHashes(identities []OIDCIdentity) map[string]struct{} {
 	return hashes
 }
 
-// integrationIssuerHashes returns issuer hashes that still render an integration
-// subject for an application on this Quay path. The plan's own application is included.
-func (r *ImageRepositoryReconciler) integrationIssuerHashes(scopes federationScopes, plan oidcIssuerPlan) (map[string]struct{}, error) {
-	hashes := issuerHashes(plan.integrationByIssuer)
+// integrationGrantKeys returns scope-hash and issuer-hash pairs that still have an
+// integration subject. The current application's pairs come from plan, so an
+// issuer rendered only for another application on the path does not keep this
+// application's grant.
+func (r *ImageRepositoryReconciler) integrationGrantKeys(scopes federationScopes, plan oidcIssuerPlan) (map[string]struct{}, error) {
+	keys := map[string]struct{}{}
+	add := func(application string, subjects []renderedOIDCSubject) {
+		if application == "" {
+			return
+		}
+		scopeHash := oidcScopeHash(applicationPullRobotScope(scopes.namespace, application))
+		for _, subject := range subjects {
+			if subject.Issuer == "" {
+				continue
+			}
+			keys[scopeHash+"\n"+oidcIssuerHash(subject.Issuer)] = struct{}{}
+		}
+	}
+	if plan.application != "" {
+		subjects := []renderedOIDCSubject{}
+		for _, list := range plan.integrationByIssuer {
+			subjects = append(subjects, list...)
+		}
+		add(plan.application, subjects)
+	}
 	for _, application := range scopes.pathApplications {
 		if application == plan.application {
 			continue
@@ -818,22 +789,18 @@ func (r *ImageRepositoryReconciler) integrationIssuerHashes(scopes federationSco
 		if err != nil {
 			return nil, err
 		}
-		for _, subject := range integrationSubjects {
-			if subject.Issuer == "" {
-				continue
-			}
-			hashes[oidcIssuerHash(subject.Issuer)] = struct{}{}
-		}
+		add(application, integrationSubjects)
 	}
-	return hashes, nil
+	return keys, nil
 }
 
 // cleanupFederatedRobots removes federated grants for a repository that is being deleted.
 // The repository itself is excluded from the live scope set. A shared Quay path keeps
 // its repository robots and rewrites their federation from the repositories that remain.
-// An application robot loses this repository's grant when another ImageRepository still
-// has that application and the issuer is still configured. The robot account is deleted
-// when that application label is gone, or when the issuer is no longer configured.
+// An application robot loses this repository's grant when that application no longer
+// renders the issuer. The account is deleted only when the scope hash matches an
+// application still present in this namespace and the issuer is no longer configured.
+// A hash that does not match a live application or image path loses the grant only.
 // Errors are returned so the finalizer stays until revocation succeeds.
 func (r *ImageRepositoryReconciler) cleanupFederatedRobots(ctx context.Context, imageRepository *irv1alpha1.ImageRepository) error {
 	imageName, _ := r.getQuayImageNameAndURL(imageRepository, r.IsOldGroup)
@@ -945,7 +912,8 @@ func (r *ImageRepositoryReconciler) deleteQuayRobot(ctx context.Context, robotNa
 
 // componentSubjectsForImage appends component subjects from other ImageRepositories
 // in the namespace that resolve to the same Quay repository, in both API groups.
-// Integration subjects are not copied. A nil client returns own unchanged.
+// A sibling is included only after it has been provisioned. Integration subjects
+// are not copied. A nil client returns own unchanged.
 func (r *ImageRepositoryReconciler) componentSubjectsForImage(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, imageName string, identities []OIDCIdentity, own []renderedOIDCSubject) ([]renderedOIDCSubject, error) {
 	merged := append([]renderedOIDCSubject(nil), own...)
 	if r.Client == nil || len(identities) == 0 {
@@ -954,6 +922,9 @@ func (r *ImageRepositoryReconciler) componentSubjectsForImage(ctx context.Contex
 	_, imageURL := r.getQuayImageNameAndURL(imageRepository, r.IsOldGroup)
 	appendFrom := func(other *irv1alpha1.ImageRepository, isOldGroup bool) error {
 		if other.Name == imageRepository.Name && other.Namespace == imageRepository.Namespace && isOldGroup == r.IsOldGroup {
+			return nil
+		}
+		if !federatedSiblingReady(other, isOldGroup) {
 			return nil
 		}
 		otherName, otherURL := r.getQuayImageNameAndURL(other, isOldGroup)
@@ -998,14 +969,32 @@ func (r *ImageRepositoryReconciler) componentSubjectsForImage(ctx context.Contex
 	return merged, nil
 }
 
+// federatedSiblingReady reports whether other has finished provisioning and is not
+// being deleted. A repository still waiting for its Component has no finalizer, so
+// its build subject must not be added to the shared robot.
+func federatedSiblingReady(other *irv1alpha1.ImageRepository, isOldGroup bool) bool {
+	if !other.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if isOldGroup {
+		return controllerutil.ContainsFinalizer(other, ImageRepositoryFinalizerOldModel)
+	}
+	return controllerutil.ContainsFinalizer(other, ImageRepositoryFinalizer)
+}
+
 // federationConfigsMatch reports whether the stored document has the same issuer,
-// subject, and audience list as desired. Extra stored entries do not match.
+// subject, and audience list as desired. A stored api_scopes list is not a match:
+// registry push and pull federation does not grant Quay management API access.
+// Extra stored entries do not match.
 func federationConfigsMatch(current, desired []quay.RobotFederationConfig) bool {
 	if len(current) != len(desired) {
 		return false
 	}
 	currentByKey := map[string][]string{}
 	for _, entry := range current {
+		if len(entry.APIScopes) > 0 {
+			return false
+		}
 		currentByKey[entry.Issuer+"\n"+entry.Subject] = entry.Audiences
 	}
 	for _, entry := range desired {

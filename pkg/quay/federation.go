@@ -97,6 +97,12 @@ func (c *QuayClient) ReplaceRobotFederation(organization, robotName string, entr
 		return err
 	}
 	if !federationDocumentsMatch(stored, entries) {
+		// The stored document is not the requested registry-only policy. Remove it
+		// before returning, including when a broader audience or api_scopes list
+		// is still present on a robot that already has a repository grant.
+		if deleteErr := c.DeleteRobotFederation(organization, shortName); deleteErr != nil {
+			return fmt.Errorf("quay federation for robot %s did not persist the requested audiences: %w", shortName, deleteErr)
+		}
 		return fmt.Errorf("quay federation for robot %s did not persist the requested audiences", shortName)
 	}
 	return nil
@@ -108,6 +114,9 @@ func federationDocumentsMatch(stored, desired []RobotFederationConfig) bool {
 	}
 	storedByKey := map[string][]string{}
 	for _, entry := range stored {
+		if len(entry.APIScopes) > 0 {
+			return false
+		}
 		storedByKey[entry.Issuer+"\n"+entry.Subject] = entry.Audiences
 	}
 	for _, entry := range desired {

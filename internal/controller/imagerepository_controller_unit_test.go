@@ -17,12 +17,15 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 
 	irv1alpha1 "github.com/konflux-ci/image-controller/api/konflux/v1alpha1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestGenerateQuayRobotAccountName(t *testing.T) {
@@ -655,5 +658,101 @@ func TestApplyDefaultImageVisibility(t *testing.T) {
 				t.Errorf("Expected visibility %s, but got %s", tc.expectedVisibility, imageRepo.Spec.Image.Visibility)
 			}
 		})
+	}
+}
+
+func TestGetQuayImageNameAndURLUsesRecordedPathWhenStatusIsEmpty(t *testing.T) {
+	r := ImageRepositoryReconciler{
+		QuayHost:         "registry.org",
+		QuayOrganization: "my-org",
+	}
+	repo := &irv1alpha1.ImageRepository{
+		ObjectMeta: v1.ObjectMeta{
+			Name:      "my-image",
+			Namespace: "my-namespace",
+			Annotations: map[string]string{
+				provisionedRepositoryAnnotation: "my-namespace/name-at-creation",
+			},
+		},
+		Spec: irv1alpha1.ImageRepositorySpec{
+			Image: irv1alpha1.ImageParameters{Name: "my-namespace/edited"},
+		},
+	}
+	name, _ := r.getQuayImageNameAndURL(repo, false)
+	if name != "my-namespace/name-at-creation" {
+		t.Fatalf("name = %s", name)
+	}
+
+	repo.Annotations[provisionedRepositoryAnnotation] = "other-namespace/name"
+	name, _ = r.getQuayImageNameAndURL(repo, false)
+	if name != "my-namespace/edited" {
+		t.Fatalf("foreign annotation used: %s", name)
+	}
+
+	repo.Annotations[provisionedRepositoryAnnotation] = "my-namespace/name-at-creation"
+	repo.Status.Image.URL = "registry.org/my-org/my-namespace/from-status"
+	name, _ = r.getQuayImageNameAndURL(repo, false)
+	if name != "my-namespace/from-status" {
+		t.Fatalf("status did not win: %s", name)
+	}
+
+	old := repo.DeepCopy()
+	old.Annotations = map[string]string{
+		provisionedRepositoryAnnotationOldModel: "my-namespace/old-path",
+	}
+	old.Status.Image.URL = ""
+	old.Spec.Image.Name = "my-namespace/edited"
+	name, _ = r.getQuayImageNameAndURL(old, true)
+	if name != "my-namespace/old-path" {
+		t.Fatalf("old annotation name = %s", name)
+	}
+}
+
+func TestEnsureProvisionedRepositoryAnnotation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := irv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	repo := &irv1alpha1.ImageRepository{
+		ObjectMeta: v1.ObjectMeta{Name: "my-image", Namespace: "my-namespace"},
+		Status: irv1alpha1.ImageRepositoryStatus{
+			Image: irv1alpha1.ImageStatus{URL: "registry.org/my-org/my-namespace/original"},
+		},
+		Spec: irv1alpha1.ImageRepositorySpec{
+			Image: irv1alpha1.ImageParameters{Name: "my-namespace/edited"},
+		},
+	}
+	r := ImageRepositoryReconciler{
+		Client:           fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(repo).WithObjects(repo).Build(),
+		QuayHost:         "registry.org",
+		QuayOrganization: "my-org",
+	}
+	if err := r.ensureProvisionedRepositoryAnnotation(context.Background(), repo, "my-namespace/original"); err != nil {
+		t.Fatal(err)
+	}
+	if repo.Annotations[provisionedRepositoryAnnotation] != "my-namespace/original" {
+		t.Fatalf("annotation = %v", repo.Annotations)
+	}
+	repo.Spec.Image.Name = "my-namespace/changed-again"
+	if err := r.ensureProvisionedRepositoryAnnotation(context.Background(), repo, "my-namespace/original"); err != nil {
+		t.Fatal(err)
+	}
+	if repo.Annotations[provisionedRepositoryAnnotation] != "my-namespace/original" {
+		t.Fatalf("annotation was replaced: %v", repo.Annotations)
+	}
+
+	wiped := repo.DeepCopy()
+	wiped.Name = "wiped"
+	wiped.Annotations = nil
+	wiped.Status.Image.URL = ""
+	wiped.ResourceVersion = ""
+	if err := r.Client.Create(context.Background(), wiped); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ensureProvisionedRepositoryAnnotation(context.Background(), wiped, "my-namespace/edited"); err != nil {
+		t.Fatal(err)
+	}
+	if wiped.Annotations[provisionedRepositoryAnnotation] != "" {
+		t.Fatalf("spec path was recorded: %v", wiped.Annotations)
 	}
 }

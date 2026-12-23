@@ -237,6 +237,32 @@ func TestReconcileOIDCFederation(t *testing.T) {
 		}
 	})
 
+	t.Run("revokes an obsolete grant when replacement federation fails", func(t *testing.T) {
+		quay.ResetTestQuayClient()
+		quayNoExistingRobot()
+		var deleted []string
+		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
+			deleted = append(deleted, robotName)
+			return true, nil
+		}
+		quay.CreateRobotAccountFunc = func(organization, robotName string) (*quay.RobotAccount, error) {
+			return nil, fmt.Errorf("ensure boom")
+		}
+		stale := federatedRobotShortName(repoPath, issuerB, false)
+		quayFederatedGrants(stale)
+		settings := &OIDCSettings{}
+		settings.SetIdentities(identities[:1])
+		r := oidcTestReconciler(settings)
+		ir := newIR(nil)
+		err := r.reconcileOIDCFederation(context.Background(), ir)
+		if err == nil || !strings.Contains(err.Error(), "ensure boom") {
+			t.Fatalf("err = %v", err)
+		}
+		if !slices.Contains(deleted, stale) {
+			t.Fatalf("deleted %v missing %s", deleted, stale)
+		}
+	})
+
 	t.Run("deletes issuers removed from applied set", func(t *testing.T) {
 		quay.ResetTestQuayClient()
 		quayNoExistingRobot()
@@ -301,10 +327,10 @@ func TestReconcileOIDCFederation(t *testing.T) {
 		}
 	})
 
-	t.Run("relabel deletes the previous application robot when it is the last repository", func(t *testing.T) {
+	t.Run("relabel unlinks the previous application robot when it is the last repository", func(t *testing.T) {
 		quay.ResetTestQuayClient()
 		quayNoExistingRobot()
-		var created, deleted []string
+		var created, deleted, removed []string
 		quay.CreateRobotAccountFunc = func(organization, robotName string) (*quay.RobotAccount, error) {
 			created = append(created, robotName)
 			return &quay.RobotAccount{Name: robotName, Token: "t"}, nil
@@ -312,6 +338,10 @@ func TestReconcileOIDCFederation(t *testing.T) {
 		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
 			deleted = append(deleted, robotName)
 			return true, nil
+		}
+		quay.RemovePermissionsForRepositoryFromAccountFunc = func(organization, imageRepository, accountName string, isRobot bool) error {
+			removed = append(removed, accountName)
+			return nil
 		}
 		settings := &OIDCSettings{}
 		settings.SetIdentities(identities[:1])
@@ -323,8 +353,11 @@ func TestReconcileOIDCFederation(t *testing.T) {
 			t.Fatal(err)
 		}
 		newRobot := federatedRobotShortName(applicationPullRobotScope(ns, application), issuerA, true)
-		if !slices.Contains(deleted, oldRobot) {
-			t.Fatalf("deleted %v missing previous application robot %s", deleted, oldRobot)
+		if slices.Contains(deleted, oldRobot) {
+			t.Fatalf("previous application robot account was deleted: %v", deleted)
+		}
+		if !slices.Contains(removed, oldRobot) {
+			t.Fatalf("removed %v missing previous application robot %s", removed, oldRobot)
 		}
 		if slices.Contains(deleted, newRobot) {
 			t.Fatalf("current application robot was deleted: %v", deleted)
@@ -409,10 +442,11 @@ func TestReconcileOIDCFederation(t *testing.T) {
 		}
 	})
 
-	t.Run("deletes a repository robot that has no grant", func(t *testing.T) {
+	t.Run("leaves a repository robot that has no grant", func(t *testing.T) {
 		quay.ResetTestQuayClient()
 		quayNoExistingRobot()
 		var deleted []string
+		listedOrganization := false
 		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
 			deleted = append(deleted, robotName)
 			return true, nil
@@ -422,7 +456,8 @@ func TestReconcileOIDCFederation(t *testing.T) {
 		}
 		stale := federatedRobotShortName(repoPath, issuerB, false)
 		quay.GetAllRobotAccountsFunc = func(organization string) ([]quay.RobotAccount, error) {
-			return []quay.RobotAccount{{Name: "org+" + stale}}, nil
+			listedOrganization = true
+			return []quay.RobotAccount{{Name: "org+" + stale, Token: "long-lived"}}, nil
 		}
 		settings := &OIDCSettings{}
 		settings.SetIdentities(identities[:1])
@@ -431,8 +466,79 @@ func TestReconcileOIDCFederation(t *testing.T) {
 		if err := r.reconcileOIDCFederation(context.Background(), ir); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(deleted, stale) {
-			t.Fatalf("deleted %v missing %s", deleted, stale)
+		if listedOrganization {
+			t.Fatal("organization robot list was called")
+		}
+		if slices.Contains(deleted, stale) {
+			t.Fatalf("robot without a grant was deleted: %v", deleted)
+		}
+	})
+
+	t.Run("unlinks an unknown-scope grant without deleting the robot", func(t *testing.T) {
+		quay.ResetTestQuayClient()
+		quayNoExistingRobot()
+		var deleted, removed []string
+		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
+			deleted = append(deleted, robotName)
+			return true, nil
+		}
+		quay.RemovePermissionsForRepositoryFromAccountFunc = func(organization, imageRepository, accountName string, isRobot bool) error {
+			removed = append(removed, accountName)
+			return nil
+		}
+		quay.CreateRobotAccountFunc = func(organization, robotName string) (*quay.RobotAccount, error) {
+			return &quay.RobotAccount{Name: robotName, Token: "t"}, nil
+		}
+		unknown := "k0123456789_0123456789abcdef0123"
+		quayFederatedGrants(unknown)
+		settings := &OIDCSettings{}
+		settings.SetIdentities(identities[:1])
+		r := oidcTestReconciler(settings)
+		if err := r.reconcileOIDCFederation(context.Background(), newIR(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(deleted, unknown) {
+			t.Fatalf("unknown-scope robot was deleted: %v", deleted)
+		}
+		if !slices.Contains(removed, unknown) {
+			t.Fatalf("removed %v missing %s", removed, unknown)
+		}
+	})
+
+	t.Run("ignores a foreign organization and a user account", func(t *testing.T) {
+		quay.ResetTestQuayClient()
+		quayNoExistingRobot()
+		var deleted, removed []string
+		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
+			deleted = append(deleted, robotName)
+			return true, nil
+		}
+		quay.RemovePermissionsForRepositoryFromAccountFunc = func(organization, imageRepository, accountName string, isRobot bool) error {
+			removed = append(removed, accountName)
+			return nil
+		}
+		quay.CreateRobotAccountFunc = func(organization, robotName string) (*quay.RobotAccount, error) {
+			return &quay.RobotAccount{Name: robotName, Token: "t"}, nil
+		}
+		foreign := "otherorg+" + federatedRobotShortName(repoPath, issuerB, false)
+		user := federatedRobotShortName(repoPath, issuerB, true)
+		quay.ListPermissionsForRepositoryFunc = func(organization, imageRepository string) (map[string]quay.UserAccount, error) {
+			return map[string]quay.UserAccount{
+				foreign: {Name: foreign, IsRobot: true, Role: "read"},
+				user:    {Name: user, IsRobot: false, Role: "read"},
+			}, nil
+		}
+		settings := &OIDCSettings{}
+		settings.SetIdentities(identities[:1])
+		r := oidcTestReconciler(settings)
+		if err := r.reconcileOIDCFederation(context.Background(), newIR(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(deleted, federatedRobotShortName(repoPath, issuerB, false)) || slices.Contains(deleted, user) {
+			t.Fatalf("foreign or user principal deleted a robot: %v", deleted)
+		}
+		if slices.Contains(removed, foreign) || slices.Contains(removed, user) {
+			t.Fatalf("foreign or user principal was unlinked: %v", removed)
 		}
 	})
 
@@ -649,8 +755,9 @@ func TestDesiredOIDCFederation(t *testing.T) {
 	newLinked := func(name, component, image string) *irv1alpha1.ImageRepository {
 		return &irv1alpha1.ImageRepository{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: ns,
+				Name:       name,
+				Namespace:  ns,
+				Finalizers: []string{ImageRepositoryFinalizer},
 				Labels: map[string]string{
 					ComponentNameLabelName:   component,
 					ApplicationNameLabelName: application,
@@ -664,9 +771,14 @@ func TestDesiredOIDCFederation(t *testing.T) {
 	ir := newLinked("one", "comp-a", imageName)
 	shared := newLinked("two", "comp-b", imageName)
 	otherURL := newLinked("three", "comp-c", ns+"/other")
+	pending := newLinked("pending", "comp-pending", imageName)
+	pending.Finalizers = nil
+	now := metav1.Now()
+	deleting := newLinked("deleting", "comp-deleting", imageName)
+	deleting.DeletionTimestamp = &now
 	settings := &OIDCSettings{}
 	settings.SetIdentities(identities)
-	r := oidcTestReconcilerWithClient(settings, oidcFakeClient(t, ir, shared, otherURL))
+	r := oidcTestReconcilerWithClient(settings, oidcFakeClient(t, ir, shared, otherURL, pending, deleting))
 
 	plan, err := r.desiredOIDCFederation(context.Background(), ir, imageName, application, identities)
 	if err != nil {
@@ -697,6 +809,12 @@ func TestDesiredOIDCFederation(t *testing.T) {
 	}
 	if slices.Contains(subjects, "system:serviceaccount:tenant:build-pipeline-comp-c") {
 		t.Fatalf("component subjects include a repository on another URL: %v", subjects)
+	}
+	if slices.Contains(subjects, "system:serviceaccount:tenant:build-pipeline-comp-pending") {
+		t.Fatalf("component subjects include a repository without a finalizer: %v", subjects)
+	}
+	if slices.Contains(subjects, "system:serviceaccount:tenant:build-pipeline-comp-deleting") {
+		t.Fatalf("component subjects include a deleting repository: %v", subjects)
 	}
 	if len(subjects) != len(wantSubjects) {
 		t.Fatalf("component subjects = %v", subjects)
@@ -759,26 +877,36 @@ func TestCleanupFederatedRobots(t *testing.T) {
 		}
 	})
 
-	t.Run("deletes repo and application robots when alone", func(t *testing.T) {
+	t.Run("deletes repository robots and unlinks the application robot when alone", func(t *testing.T) {
 		quay.ResetTestQuayClient()
-		var deleted []string
+		var deleted, removed []string
 		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
 			deleted = append(deleted, robotName)
 			return true, nil
 		}
+		quay.RemovePermissionsForRepositoryFromAccountFunc = func(organization, imageRepository, accountName string, isRobot bool) error {
+			removed = append(removed, accountName)
+			return nil
+		}
 		ir := newIR("alone")
-		want := []string{
+		wantDeleted := []string{
 			federatedRobotShortName(repoPath, issuer, false),
 			federatedRobotShortName(repoPath, issuer, true),
-			federatedRobotShortName(applicationPullRobotScope(ns, application), issuer, true),
 		}
-		quayFederatedGrants(want...)
+		appRobot := federatedRobotShortName(applicationPullRobotScope(ns, application), issuer, true)
+		quayFederatedGrants(append(wantDeleted, appRobot)...)
 		r := oidcTestReconcilerWithClient(nil, fake.NewClientBuilder().WithScheme(scheme).WithObjects(ir).Build())
 		r.cleanupFederatedRobots(context.Background(), ir)
-		for _, name := range want {
+		for _, name := range wantDeleted {
 			if !slices.Contains(deleted, name) {
 				t.Fatalf("deleted %v missing %s", deleted, name)
 			}
+		}
+		if slices.Contains(deleted, appRobot) {
+			t.Fatalf("application robot account was deleted: %v", deleted)
+		}
+		if !slices.Contains(removed, appRobot) {
+			t.Fatalf("removed %v missing %s", removed, appRobot)
 		}
 	})
 
@@ -858,12 +986,16 @@ func TestCleanupFederatedRobots(t *testing.T) {
 		}
 	})
 
-	t.Run("deletes the application robot from its Quay grant when the label is gone", func(t *testing.T) {
+	t.Run("unlinks the application robot when the label is gone", func(t *testing.T) {
 		quay.ResetTestQuayClient()
-		var deleted []string
+		var deleted, removed []string
 		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
 			deleted = append(deleted, robotName)
 			return true, nil
+		}
+		quay.RemovePermissionsForRepositoryFromAccountFunc = func(organization, imageRepository, accountName string, isRobot bool) error {
+			removed = append(removed, accountName)
+			return nil
 		}
 		ir := newIR("nolabel")
 		delete(ir.Labels, ApplicationNameLabelName)
@@ -875,8 +1007,11 @@ func TestCleanupFederatedRobots(t *testing.T) {
 		if err := r.cleanupFederatedRobots(context.Background(), ir); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(deleted, appRobot) {
-			t.Fatalf("deleted %v missing application robot %s", deleted, appRobot)
+		if slices.Contains(deleted, appRobot) {
+			t.Fatalf("application robot account was deleted: %v", deleted)
+		}
+		if !slices.Contains(removed, appRobot) {
+			t.Fatalf("removed %v missing application robot %s", removed, appRobot)
 		}
 	})
 }
@@ -1114,5 +1249,93 @@ func oidcTestReconcilerWithClient(settings *OIDCSettings, cl client.Client) *Ima
 		QuayOrganization: "org",
 		QuayHost:         "quay.io",
 		OIDC:             settings,
+	}
+}
+
+func TestApplicationGrantWantedIsPerApplication(t *testing.T) {
+	const (
+		ns     = "tenant"
+		issuer = "https://oidc.example"
+	)
+	identities := []OIDCIdentity{{
+		Issuer:                         issuer,
+		IntegrationTestSubjectTemplate: "system:serviceaccount:{{.Namespace}}:integration-test-{{.Application}}",
+		Audiences:                      []string{"quay.example.com"},
+	}}
+	settings := &OIDCSettings{}
+	settings.SetIdentities(identities)
+	r := oidcTestReconciler(settings)
+	scopes := federationScopes{
+		namespace:        ns,
+		pathApplications: []string{"app-a", "app-b"},
+	}
+	plan := oidcIssuerPlan{application: "app-a"}
+	keys, err := r.integrationGrantKeys(scopes, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	robotA := parsedFederatedRobot{
+		scopeHash:  oidcScopeHash(applicationPullRobotScope(ns, "app-a")),
+		issuerHash: oidcIssuerHash(issuer),
+	}
+	if applicationGrantWanted(robotA, keys) {
+		t.Fatal("app-a kept a grant rendered only for app-b")
+	}
+	robotB := parsedFederatedRobot{
+		scopeHash:  oidcScopeHash(applicationPullRobotScope(ns, "app-b")),
+		issuerHash: oidcIssuerHash(issuer),
+	}
+	if !applicationGrantWanted(robotB, keys) {
+		t.Fatal("app-b grant was dropped")
+	}
+}
+
+func TestFederationConfigsMatchRejectsAPIScopes(t *testing.T) {
+	desired := []quay.RobotFederationConfig{{
+		Issuer:    "https://oidc.example",
+		Subject:   "sub",
+		Audiences: []string{"quay"},
+	}}
+	stored := []quay.RobotFederationConfig{{
+		Issuer:    "https://oidc.example",
+		Subject:   "sub",
+		Audiences: []string{"quay"},
+		APIScopes: []string{"org:admin"},
+	}}
+	if federationConfigsMatch(stored, desired) {
+		t.Fatal("stored api_scopes were treated as compliant")
+	}
+	if !federationConfigsMatch(desired, desired) {
+		t.Fatal("registry-only config should match")
+	}
+}
+
+func TestCleanupFederatedRobotsUsesRecordedPath(t *testing.T) {
+	const ns = "tenant"
+	original := ns + "/original"
+	quay.ResetTestQuayClient()
+	var listed []string
+	quay.ListPermissionsForRepositoryFunc = func(organization, imageRepository string) (map[string]quay.UserAccount, error) {
+		listed = append(listed, imageRepository)
+		return map[string]quay.UserAccount{}, nil
+	}
+	ir := &irv1alpha1.ImageRepository{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ir",
+			Namespace: ns,
+			Annotations: map[string]string{
+				provisionedRepositoryAnnotation: original,
+			},
+		},
+		Spec: irv1alpha1.ImageRepositorySpec{
+			Image: irv1alpha1.ImageParameters{Name: ns + "/edited"},
+		},
+	}
+	r := oidcTestReconciler(nil)
+	if err := r.cleanupFederatedRobots(context.Background(), ir); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0] != original {
+		t.Fatalf("listed %v, want %s", listed, original)
 	}
 }

@@ -143,6 +143,105 @@ func TestQuayClient_RobotFederation(t *testing.T) {
 		assert.Assert(t, gock.IsDone())
 	})
 
+	t.Run("does not leave a broader stored audience active", func(t *testing.T) {
+		defer gock.Off()
+		client := federationTestClient(t)
+		broader := []RobotFederationConfig{{
+			Issuer:    "https://oidc.example.com",
+			Subject:   "sub",
+			Audiences: []string{"quay", "broader"},
+		}}
+		requested := []RobotFederationConfig{{
+			Issuer:    "https://oidc.example.com",
+			Subject:   "sub",
+			Audiences: []string{"quay"},
+		}}
+		gock.New(testQuayApiUrl).
+			Get(federationPath).
+			Reply(http.StatusOK).
+			JSON(broader)
+		gock.New(testQuayApiUrl).
+			Post(federationPath).
+			Reply(http.StatusOK).
+			JSON(requested)
+		gock.New(testQuayApiUrl).
+			Get(federationPath).
+			Reply(http.StatusOK).
+			JSON(broader)
+		gock.New(testQuayApiUrl).
+			Delete(federationPath).
+			Reply(http.StatusNoContent)
+
+		err := client.ReplaceRobotFederation("org", robot, requested)
+		assert.ErrorContains(t, err, "did not persist the requested audiences")
+		assert.Assert(t, gock.IsDone())
+	})
+
+	t.Run("replace deletes the document when stored audiences do not match", func(t *testing.T) {
+		defer gock.Off()
+		client := federationTestClient(t)
+		gock.New(testQuayApiUrl).
+			Get(federationPath).
+			Reply(http.StatusNotFound)
+		want := []RobotFederationConfig{{
+			Issuer:    "https://oidc.example.com",
+			Subject:   "sub",
+			Audiences: []string{"quay"},
+		}}
+		gock.New(testQuayApiUrl).
+			Post(federationPath).
+			Reply(http.StatusOK).
+			JSON(want)
+		gock.New(testQuayApiUrl).
+			Get(federationPath).
+			Reply(http.StatusOK).
+			JSON([]RobotFederationConfig{{
+				Issuer:    "https://oidc.example.com",
+				Subject:   "sub",
+				Audiences: []string{"quay", "broader"},
+			}})
+		gock.New(testQuayApiUrl).
+			Delete(federationPath).
+			Reply(http.StatusNoContent)
+
+		err := client.ReplaceRobotFederation("org", robot, want)
+		assert.ErrorContains(t, err, "did not persist the requested audiences")
+		assert.Assert(t, gock.IsDone())
+	})
+
+	t.Run("replace deletes the document when stored api_scopes remain", func(t *testing.T) {
+		defer gock.Off()
+		client := federationTestClient(t)
+		gock.New(testQuayApiUrl).
+			Get(federationPath).
+			Reply(http.StatusNotFound)
+		want := []RobotFederationConfig{{
+			Issuer:    "https://oidc.example.com",
+			Subject:   "sub",
+			Audiences: []string{"quay"},
+		}}
+		gock.New(testQuayApiUrl).
+			Post(federationPath).
+			Reply(http.StatusOK).
+			JSON(want)
+		gock.New(testQuayApiUrl).
+			Get(federationPath).
+			Reply(http.StatusOK).
+			JSON([]RobotFederationConfig{{
+				Issuer:    "https://oidc.example.com",
+				Subject:   "sub",
+				Audiences: []string{"quay"},
+				APIScopes: []string{"org:admin"},
+			}})
+		gock.New(testQuayApiUrl).
+			Delete(federationPath).
+			Reply(http.StatusNoContent)
+
+		err := client.ReplaceRobotFederation("org", robot, want)
+		assert.ErrorContains(t, err, "did not persist the requested audiences")
+		assert.Assert(t, gock.IsDone())
+	})
+
 	t.Run("delete federation", func(t *testing.T) {
 		defer gock.Off()
 		client := federationTestClient(t)
