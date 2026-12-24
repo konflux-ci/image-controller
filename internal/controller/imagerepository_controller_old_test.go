@@ -162,8 +162,9 @@ var _ = Describe("Image repository controller (old group)", func() {
 			waitImageRepositoryFinalizerOnImageRepositoryOldModel(resourceKey)
 
 			imageRepository := getImageRepositoryOldModel(resourceKey)
-			Expect(imageRepository.Annotations).To(HaveLen(1))
+			Expect(imageRepository.Annotations).To(HaveLen(2))
 			Expect(imageRepository.Annotations[namespacePullSecretEnsuredAnnotationOldModel]).To(Equal("true"))
+			Expect(imageRepository.Annotations[provisionedRepositoryAnnotationOldModel]).To(Equal(expectedImageName))
 			Expect(imageRepository.Spec.Image.Name).To(Equal(expectedImageName))
 			Expect(imageRepository.Spec.Image.Visibility).To(Equal(imagerepositoryv1alpha1.ImageVisibilityPublic))
 			Expect(imageRepository.OwnerReferences).To(BeEmpty())
@@ -624,8 +625,9 @@ var _ = Describe("Image repository controller (old group)", func() {
 			} else {
 				Expect(component.Spec.ContainerImage).To(BeEmpty())
 			}
-			Expect(imageRepository.Annotations).To(HaveLen(1))
+			Expect(imageRepository.Annotations).To(HaveLen(2))
 			Expect(imageRepository.Annotations[namespacePullSecretEnsuredAnnotationOldModel]).To(Equal("true"))
+			Expect(imageRepository.Annotations[provisionedRepositoryAnnotationOldModel]).To(Equal(expectedImageName))
 			Expect(imageRepository.Spec.Image.Name).To(Equal(expectedImageName))
 			Expect(imageRepository.Spec.Image.Visibility).To(Equal(imagerepositoryv1alpha1.ImageVisibilityPublic))
 			Expect(imageRepository.OwnerReferences).To(HaveLen(1))

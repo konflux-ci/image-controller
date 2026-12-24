@@ -35,6 +35,16 @@ type QuayService interface {
 	GetRobotAccount(organization string, robotName string) (*RobotAccount, error)
 	CreateRobotAccount(organization string, robotName string) (*RobotAccount, error)
 	DeleteRobotAccount(organization string, robotName string) (bool, error)
+	// GetRobotFederation returns the robot's federation bindings.
+	// A missing federation document is an empty list.
+	GetRobotFederation(organization string, robotName string) ([]RobotFederationConfig, error)
+	// ReplaceRobotFederation replaces the robot's federation list.
+	// An empty list deletes the federation document.
+	// Existing bindings are resent with their id so Quay keeps them.
+	// Audiences are always included. api_scopes is never sent.
+	ReplaceRobotFederation(organization string, robotName string, entries []RobotFederationConfig) error
+	// DeleteRobotFederation removes the robot's federation document.
+	DeleteRobotFederation(organization string, robotName string) error
 	AddPermissionsForRepositoryToAccount(organization, imageRepository, accountName string, isRobot, isWrite bool) error
 	RemovePermissionsForRepositoryFromAccount(organization, imageRepository, accountName string, isRobot bool) error
 	ListPermissionsForRepository(organization, imageRepository string) (map[string]UserAccount, error)
@@ -858,7 +868,10 @@ func (c *QuayClient) GetAllRepositories(organization string) ([]Repository, erro
 	return repositories, nil
 }
 
-// GetAllRobotAccounts returns all robot accounts of the DEFAULT_QUAY_ORG organization (used in e2e-tests)
+// GetAllRobotAccounts returns all robot accounts of the organization.
+// The response includes long-lived robot tokens. Decode errors omit the body
+// so a failed response is not written into a log. The image controller does
+// not call this during reconciliation.
 func (c *QuayClient) GetAllRobotAccounts(organization string) ([]RobotAccount, error) {
 	url := fmt.Sprintf("%s/organization/%s/robots", c.url, organization)
 
@@ -875,8 +888,8 @@ func (c *QuayClient) GetAllRobotAccounts(organization string) ([]RobotAccount, e
 		Robots []RobotAccount
 	}
 	var response Response
-	if err := resp.GetJson(&response); err != nil {
-		return nil, err
+	if err := json.Unmarshal(resp.body, &response); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal robot account list")
 	}
 	return response.Robots, nil
 }

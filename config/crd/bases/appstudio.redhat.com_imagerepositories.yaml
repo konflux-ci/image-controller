@@ -128,6 +128,23 @@ spec:
                       were generated.
                     format: date-time
                     type: string
+                  oidc-application:
+                    description: |-
+                      OIDCApplication is the application label used when application pull robots were last applied.
+                    type: string
+                  oidc-issuers:
+                    description: |-
+                      OIDCIssuers lists the issuer URLs whose federated robots this repository last applied.
+                      Federated robot short names are computed from these issuers and are not stored here.
+                      push-robot-account and pull-robot-account keep the random-suffix robots that back long-lived secrets.
+                    items:
+                      type: string
+                    type: array
+                  oidc-message:
+                    description: |-
+                      OIDCMessage records subject templates that were skipped, for example a template that
+                      needs a service account when the repository is not linked to a component.
+                    type: string
                   pull-robot-account:
                     description: |-
                       PullRobotAccountName is present only if ImageRepository has labels that connect it to Application and Component.
