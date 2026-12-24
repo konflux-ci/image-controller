@@ -23,6 +23,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -79,6 +81,13 @@ const (
 	// remove after fully migrated to new group
 	namespacePullSecretEnsuredAnnotationOldModel = "image-controller.appstudio.redhat.com/namespace-pull-secret-ensured"
 
+	// provisionedRepositoryAnnotation records the Quay path created for this object.
+	// spec.image.name on the legacy API can change without renaming the repository,
+	// and status.image.url can be wiped. Finalization reads this annotation.
+	provisionedRepositoryAnnotation = "build.konflux-ci.dev/provisioned-repository"
+	// remove after fully migrated to new group
+	provisionedRepositoryAnnotationOldModel = "image-controller.appstudio.redhat.com/provisioned-repository"
+
 	imageControllerNamespaceName         = "image-controller"
 	disabledOldModelMessage              = "old component model resources processing is disabled in favor of new component model"
 	disableOldModelConfigMapResourceName = "disable-old-model"
@@ -94,6 +103,10 @@ type ImageRepositoryReconciler struct {
 	QuayHost                   string
 	QuayOrganization           string
 	QuayImageDefaultVisibility string
+
+	// OIDC is shared by the old and new API group reconcilers.
+	// Nil means federation is not configured.
+	OIDC *OIDCSettings
 
 	// IsOldGroup indicates if this reconciler instance is for the old API group
 	// remove after fully migrated to new group
@@ -116,6 +129,7 @@ func (r *ImageRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		QuayHost:                   r.QuayHost,
 		QuayOrganization:           r.QuayOrganization,
 		QuayImageDefaultVisibility: r.QuayImageDefaultVisibility,
+		OIDC:                       r.OIDC,
 		IsOldGroup:                 false,
 	}
 	if err := ctrl.NewControllerManagedBy(mgr).
@@ -134,6 +148,7 @@ func (r *ImageRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		QuayHost:                   r.QuayHost,
 		QuayOrganization:           r.QuayOrganization,
 		QuayImageDefaultVisibility: r.QuayImageDefaultVisibility,
+		OIDC:                       r.OIDC,
 		IsOldGroup:                 true,
 	}
 	if err := ctrl.NewControllerManagedBy(mgr).
@@ -378,8 +393,10 @@ func (r *ImageRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				}
 			}
 
-			// Do not block deletion on failures
-			r.CleanupImageRepository(ctx, imageRepository, !(imageRepositoryFound || skipDeletion))
+			if err := r.CleanupImageRepository(ctx, imageRepository, !(imageRepositoryFound || skipDeletion)); err != nil {
+				log.Error(err, "failed to clean up image repository; keeping finalizer", l.Action, l.ActionDelete)
+				return ctrl.Result{}, err
+			}
 
 			// remove after fully migrated to new group
 			if !r.IsOldGroup {
@@ -488,6 +505,10 @@ func (r *ImageRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	// Finalizer is present, image repository should exist.
 	imageNameInOrg, imageUrl := r.getQuayImageNameAndURL(imageRepository, r.IsOldGroup)
+	if err := r.ensureProvisionedRepositoryAnnotation(ctx, imageRepository, imageNameInOrg); err != nil {
+		log.Error(err, "failed to record provisioned repository path")
+		return ctrl.Result{}, err
+	}
 
 	// Check status fields and mark the object as damaged if status was lost.
 	s := imageRepository.Status
@@ -742,6 +763,11 @@ func (r *ImageRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
+	if err = r.reconcileOIDCFederation(ctx, imageRepository); err != nil {
+		log.Error(err, "failed to reconcile OIDC robot federation")
+		return ctrl.Result{}, err
+	}
+
 	if err = r.HandleNotifications(ctx, imageRepository); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -961,6 +987,9 @@ func (r *ImageRepositoryReconciler) ProvisionImageRepository(ctx context.Context
 	if imageRepository.Annotations == nil {
 		imageRepository.Annotations = make(map[string]string)
 	}
+	if imageRepository.Annotations[provisionedRepositoryAnnotationKey(r.IsOldGroup)] == "" {
+		imageRepository.Annotations[provisionedRepositoryAnnotationKey(r.IsOldGroup)] = imageRepositoryName
+	}
 
 	// remove after fully migrated to new group
 	if !r.IsOldGroup {
@@ -1001,41 +1030,159 @@ func (r *ImageRepositoryReconciler) ProvisionImageRepository(ctx context.Context
 // It must be used to get image name instead of accessing spec.image.name which could have a wrong information.
 // Example return values: tenant/image, quay.io/org/tenant/image
 func (r *ImageRepositoryReconciler) getQuayImageNameAndURL(imageRepository *irv1alpha1.ImageRepository, isOldGroup bool) (string, string) {
-	if imageRepository.Status.Image.URL != "" {
-		// It's possible to read the data from the status
-		imageURL := imageRepository.Status.Image.URL
-
-		// Image must have prefix to satisfy security constraints
-		expectedRegistryAndOrgPrefix := fmt.Sprintf("%s/%s/", r.QuayHost, r.QuayOrganization)
-		expectedImageUrlPrefix := fmt.Sprintf("%s%s/", expectedRegistryAndOrgPrefix, imageRepository.Namespace)
-		if strings.HasPrefix(imageURL, expectedImageUrlPrefix) {
-			// Image Url in status does not violate security constraints
-			imageRepositoryName := strings.TrimPrefix(imageURL, expectedRegistryAndOrgPrefix)
-			return imageRepositoryName, imageURL
-		}
-		// Status has invalid record that attempts to access a not owned resource, ignore it.
+	if name, imageURL, ok := r.repositoryPathFromStatus(imageRepository); ok {
+		return name, imageURL
+	}
+	if name, imageURL, ok := r.repositoryPathFromAnnotation(imageRepository, isOldGroup); ok {
+		return name, imageURL
 	}
 
-	var imageRepositoryName string
-	if imageRepository.Spec.Image.Name == "" {
-		if isComponentLinked(imageRepository, isOldGroup) {
-			componentName := imageRepository.Labels[ComponentNameLabelName]
-			// remove after fully migrated to new group
-			if isOldGroup {
-				componentName = imageRepository.Labels[ComponentNameLabelNameOldModel]
-			}
-			imageRepositoryName = imageRepository.Namespace + "/" + componentName
-		} else {
-			imageRepositoryName = imageRepository.Namespace + "/" + imageRepository.Name
-		}
+	imageRepositoryName := repositoryNameFromSpec(imageRepository, isOldGroup)
+	canonical, ok := canonicalRepositoryPath(imageRepository.Namespace, imageRepositoryName)
+	if !ok {
+		imageRepositoryName = defaultRepositoryName(imageRepository, isOldGroup)
 	} else {
-		imageRepositoryName = strings.TrimPrefix(imageRepository.Spec.Image.Name, "/")
-		if !strings.HasPrefix(imageRepositoryName, imageRepository.Namespace+"/") {
-			imageRepositoryName = imageRepository.Namespace + "/" + imageRepositoryName
-		}
+		imageRepositoryName = canonical
 	}
 	imageURL := fmt.Sprintf("%s/%s/%s", r.QuayHost, r.QuayOrganization, imageRepositoryName)
 	return imageRepositoryName, imageURL
+}
+
+// repositoryNameFromSpec returns the requested repository path, prefixed with the
+// namespace when the spec omits it. An empty spec uses the component or object name.
+func repositoryNameFromSpec(imageRepository *irv1alpha1.ImageRepository, isOldGroup bool) string {
+	if imageRepository.Spec.Image.Name == "" {
+		return defaultRepositoryName(imageRepository, isOldGroup)
+	}
+	imageRepositoryName := strings.TrimPrefix(imageRepository.Spec.Image.Name, "/")
+	if !strings.HasPrefix(imageRepositoryName, imageRepository.Namespace+"/") {
+		imageRepositoryName = imageRepository.Namespace + "/" + imageRepositoryName
+	}
+	return imageRepositoryName
+}
+
+// defaultRepositoryName is the path used when spec.image.name is empty or rejected.
+func defaultRepositoryName(imageRepository *irv1alpha1.ImageRepository, isOldGroup bool) string {
+	if isComponentLinked(imageRepository, isOldGroup) {
+		componentName := imageRepository.Labels[ComponentNameLabelName]
+		// remove after fully migrated to new group
+		if isOldGroup {
+			componentName = imageRepository.Labels[ComponentNameLabelNameOldModel]
+		}
+		return imageRepository.Namespace + "/" + componentName
+	}
+	return imageRepository.Namespace + "/" + imageRepository.Name
+}
+
+// repositoryPathFromStatus returns the Quay path stored in status when that URL
+// belongs to this registry, organization, and namespace.
+func (r *ImageRepositoryReconciler) repositoryPathFromStatus(imageRepository *irv1alpha1.ImageRepository) (string, string, bool) {
+	imageURL := imageRepository.Status.Image.URL
+	if imageURL == "" {
+		return "", "", false
+	}
+	expectedRegistryAndOrgPrefix := fmt.Sprintf("%s/%s/", r.QuayHost, r.QuayOrganization)
+	expectedImageUrlPrefix := fmt.Sprintf("%s%s/", expectedRegistryAndOrgPrefix, imageRepository.Namespace)
+	if !strings.HasPrefix(imageURL, expectedImageUrlPrefix) {
+		return "", "", false
+	}
+	name, ok := canonicalRepositoryPath(imageRepository.Namespace, strings.TrimPrefix(imageURL, expectedRegistryAndOrgPrefix))
+	if !ok {
+		return "", "", false
+	}
+	return name, fmt.Sprintf("%s/%s/%s", r.QuayHost, r.QuayOrganization, name), true
+}
+
+// repositoryPathFromAnnotation returns the path recorded at provision time.
+// A path outside this namespace is ignored.
+func (r *ImageRepositoryReconciler) repositoryPathFromAnnotation(imageRepository *irv1alpha1.ImageRepository, isOldGroup bool) (string, string, bool) {
+	if imageRepository.Annotations == nil {
+		return "", "", false
+	}
+	name, ok := canonicalRepositoryPath(imageRepository.Namespace, imageRepository.Annotations[provisionedRepositoryAnnotationKey(isOldGroup)])
+	if !ok {
+		return "", "", false
+	}
+	imageURL := fmt.Sprintf("%s/%s/%s", r.QuayHost, r.QuayOrganization, name)
+	return name, imageURL, true
+}
+
+// ensureProvisionedRepositoryAnnotation records the status URL path once.
+// A later spec.image.name edit does not replace it. An empty status does not
+// record the spec path.
+func (r *ImageRepositoryReconciler) ensureProvisionedRepositoryAnnotation(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, imageName string) error {
+	if _, _, ok := r.repositoryPathFromAnnotation(imageRepository, r.IsOldGroup); ok {
+		return nil
+	}
+	statusName, _, ok := r.repositoryPathFromStatus(imageRepository)
+	if !ok || statusName != imageName {
+		return nil
+	}
+	if imageRepository.Annotations == nil {
+		imageRepository.Annotations = map[string]string{}
+	}
+	imageRepository.Annotations[provisionedRepositoryAnnotationKey(r.IsOldGroup)] = statusName
+	return r.updateImageRepository(ctx, imageRepository)
+}
+
+func provisionedRepositoryAnnotationKey(isOldGroup bool) string {
+	if isOldGroup {
+		return provisionedRepositoryAnnotationOldModel
+	}
+	return provisionedRepositoryAnnotation
+}
+
+// canonicalRepositoryPath unescapes name and reports whether it stays inside namespace.
+// A segment of "." or ".." is rejected, including percent-encoded forms. A segment
+// that merely contains dots, such as "b..c", is kept.
+func canonicalRepositoryPath(namespace, name string) (string, bool) {
+	decoded, ok := unescapeRepositoryPath(name)
+	if !ok {
+		return "", false
+	}
+	if !repositoryPathInNamespace(namespace, decoded) {
+		return "", false
+	}
+	return decoded, true
+}
+
+// unescapeRepositoryPath repeatedly decodes percent-escapes. More than eight
+// passes is rejected so a crafted encoding cannot spin.
+func unescapeRepositoryPath(name string) (string, bool) {
+	decoded := name
+	for i := 0; i < 8; i++ {
+		next, err := url.PathUnescape(decoded)
+		if err != nil {
+			return "", false
+		}
+		if next == decoded {
+			return decoded, true
+		}
+		decoded = next
+	}
+	return "", false
+}
+
+// repositoryPathInNamespace reports whether name is a slash-separated path whose
+// first segment is namespace and which contains no empty, ".", or ".." segment.
+func repositoryPathInNamespace(namespace, name string) bool {
+	prefix := namespace + "/"
+	if namespace == "" || !strings.HasPrefix(name, prefix) || len(name) == len(prefix) {
+		return false
+	}
+	if path.Clean(name) != name {
+		return false
+	}
+	segments := strings.Split(name, "/")
+	if segments[0] != namespace {
+		return false
+	}
+	for _, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 type imageRepositoryAccessData struct {
@@ -1196,8 +1343,12 @@ func (r *ImageRepositoryReconciler) RegenerateNamespaceRobotAccessToken(ctx cont
 }
 
 // CleanupImageRepository deletes image repository and corresponding robot account(s).
-func (r *ImageRepositoryReconciler) CleanupImageRepository(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, removeRepository bool) {
+func (r *ImageRepositoryReconciler) CleanupImageRepository(ctx context.Context, imageRepository *irv1alpha1.ImageRepository, removeRepository bool) error {
 	log := ctrllog.FromContext(ctx).WithName("RepositoryCleanup")
+
+	if err := r.cleanupFederatedRobots(ctx, imageRepository); err != nil {
+		return err
+	}
 
 	robotAccountName := imageRepository.Status.Credentials.PushRobotAccountName
 	if robotAccountName != "" {
@@ -1225,7 +1376,7 @@ func (r *ImageRepositoryReconciler) CleanupImageRepository(ctx context.Context, 
 
 	if !removeRepository {
 		log.Info("Skipping the removal of image repository", "RepoName", imageRepositoryUrl)
-		return
+		return nil
 	}
 
 	isImageRepositoryDeleted, err := r.QuayClient.DeleteRepository(r.QuayOrganization, imageRepositoryName)
@@ -1235,6 +1386,7 @@ func (r *ImageRepositoryReconciler) CleanupImageRepository(ctx context.Context, 
 	if isImageRepositoryDeleted {
 		log.Info("Deleted image repository", "ImageRepository", imageRepositoryName, l.Action, l.ActionDelete)
 	}
+	return nil
 }
 
 func (r *ImageRepositoryReconciler) ChangeImageRepositoryVisibility(ctx context.Context, imageRepository *irv1alpha1.ImageRepository) error {

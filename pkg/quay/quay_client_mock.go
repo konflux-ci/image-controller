@@ -38,6 +38,9 @@ var (
 	GetRobotAccountFunc                           func(organization string, robotName string) (*RobotAccount, error)
 	CreateRobotAccountFunc                        func(organization string, robotName string) (*RobotAccount, error)
 	DeleteRobotAccountFunc                        func(organization string, robotName string) (bool, error)
+	GetRobotFederationFunc                        func(organization string, robotName string) ([]RobotFederationConfig, error)
+	ReplaceRobotFederationFunc                    func(organization string, robotName string, entries []RobotFederationConfig) error
+	DeleteRobotFederationFunc                     func(organization string, robotName string) error
 	AddPermissionsForRepositoryToAccountFunc      func(organization, imageRepository, accountName string, isRobot, isWrite bool) error
 	RemovePermissionsForRepositoryFromAccountFunc func(organization, imageRepository, accountName string, isRobot bool) error
 	ListPermissionsForRepositoryFunc              func(organization, imageRepository string) (map[string]UserAccount, error)
@@ -49,6 +52,7 @@ var (
 	EnsureTeamFunc                                func(organization, teamName string) ([]Member, error)
 	GetTeamMembersFunc                            func(organization, teamName string) ([]Member, error)
 	RegenerateRobotAccountTokenFunc               func(organization string, robotName string) (*RobotAccount, error)
+	GetAllRobotAccountsFunc                       func(organization string) ([]RobotAccount, error)
 	GetNotificationsFunc                          func(organization, repository string) ([]Notification, error)
 	CreateNotificationFunc                        func(organization, repository string, notification Notification) (*Notification, error)
 	UpdateNotificationFunc                        func(organization, repository string, notificationUuid string, notification Notification) (*Notification, error)
@@ -65,6 +69,11 @@ func ResetTestQuayClient() {
 	}
 	CreateRobotAccountFunc = func(organization, robotName string) (*RobotAccount, error) { return &RobotAccount{}, nil }
 	DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) { return true, nil }
+	GetRobotFederationFunc = func(organization, robotName string) ([]RobotFederationConfig, error) {
+		return []RobotFederationConfig{}, nil
+	}
+	ReplaceRobotFederationFunc = func(organization, robotName string, entries []RobotFederationConfig) error { return nil }
+	DeleteRobotFederationFunc = func(organization, robotName string) error { return nil }
 	AddPermissionsForRepositoryToAccountFunc = func(organization, imageRepository, accountName string, isRobot, isWrite bool) error { return nil }
 	RemovePermissionsForRepositoryFromAccountFunc = func(organization, imageRepository, accountName string, isRobot bool) error { return nil }
 	ListPermissionsForRepositoryFunc = func(organization, imageRepository string) (map[string]UserAccount, error) { return nil, nil }
@@ -76,6 +85,7 @@ func ResetTestQuayClient() {
 	EnsureTeamFunc = func(organization, teamName string) ([]Member, error) { return []Member{}, nil }
 	GetTeamMembersFunc = func(organization, teamName string) ([]Member, error) { return []Member{}, nil }
 	RegenerateRobotAccountTokenFunc = func(organization, robotName string) (*RobotAccount, error) { return &RobotAccount{}, nil }
+	GetAllRobotAccountsFunc = func(organization string) ([]RobotAccount, error) { return nil, nil }
 	GetNotificationsFunc = func(organization, repository string) ([]Notification, error) { return []Notification{}, nil }
 	CreateNotificationFunc = func(organization, repository string, notification Notification) (*Notification, error) {
 		return &Notification{}, nil
@@ -124,6 +134,21 @@ func ResetTestQuayClientToFails() {
 		Fail("DeleteRobotAccount invoked")
 		return true, nil
 	}
+	GetRobotFederationFunc = func(organization, robotName string) ([]RobotFederationConfig, error) {
+		defer GinkgoRecover()
+		Fail("GetRobotFederation invoked")
+		return nil, nil
+	}
+	ReplaceRobotFederationFunc = func(organization, robotName string, entries []RobotFederationConfig) error {
+		defer GinkgoRecover()
+		Fail("ReplaceRobotFederation invoked")
+		return nil
+	}
+	DeleteRobotFederationFunc = func(organization, robotName string) error {
+		defer GinkgoRecover()
+		Fail("DeleteRobotFederation invoked")
+		return nil
+	}
 	AddPermissionsForRepositoryToAccountFunc = func(organization, imageRepository, accountName string, isRobot, isWrite bool) error {
 		defer GinkgoRecover()
 		Fail("AddPermissionsForRepositoryToAccount invoked")
@@ -134,10 +159,11 @@ func ResetTestQuayClientToFails() {
 		Fail("RemovePermissionsToRepositoryForAccount invoked")
 		return nil
 	}
+	// Every ImageRepository reconcile lists permissions to find federated robots.
+	// An empty map means there is nothing to revoke. Tests that care about the
+	// grant list replace this function.
 	ListPermissionsForRepositoryFunc = func(organization, imageRepository string) (map[string]UserAccount, error) {
-		defer GinkgoRecover()
-		Fail("ListPermissionsForRepository invoked")
-		return nil, nil
+		return map[string]UserAccount{}, nil
 	}
 	AddReadPermissionsForRepositoryToTeamFunc = func(organization, imageRepository, teamName string) error {
 		defer GinkgoRecover()
@@ -177,6 +203,11 @@ func ResetTestQuayClientToFails() {
 	RegenerateRobotAccountTokenFunc = func(organization, robotName string) (*RobotAccount, error) {
 		defer GinkgoRecover()
 		Fail("RegenerateRobotAccountToken invoked")
+		return nil, nil
+	}
+	GetAllRobotAccountsFunc = func(organization string) ([]RobotAccount, error) {
+		defer GinkgoRecover()
+		Fail("GetAllRobotAccounts invoked")
 		return nil, nil
 	}
 	GetNotificationsFunc = func(organization, repository string) ([]Notification, error) {
@@ -222,6 +253,15 @@ func (c TestQuayClient) CreateRobotAccount(organization string, robotName string
 func (c TestQuayClient) DeleteRobotAccount(organization string, robotName string) (bool, error) {
 	return DeleteRobotAccountFunc(organization, robotName)
 }
+func (c TestQuayClient) GetRobotFederation(organization string, robotName string) ([]RobotFederationConfig, error) {
+	return GetRobotFederationFunc(organization, robotName)
+}
+func (c TestQuayClient) ReplaceRobotFederation(organization string, robotName string, entries []RobotFederationConfig) error {
+	return ReplaceRobotFederationFunc(organization, robotName, entries)
+}
+func (c TestQuayClient) DeleteRobotFederation(organization string, robotName string) error {
+	return DeleteRobotFederationFunc(organization, robotName)
+}
 func (c TestQuayClient) AddPermissionsForRepositoryToAccount(organization, imageRepository, accountName string, isRobot, isWrite bool) error {
 	return AddPermissionsForRepositoryToAccountFunc(organization, imageRepository, accountName, isRobot, isWrite)
 }
@@ -259,7 +299,10 @@ func (c TestQuayClient) GetAllRepositories(organization string) ([]Repository, e
 	return nil, nil
 }
 func (c TestQuayClient) GetAllRobotAccounts(organization string) ([]RobotAccount, error) {
-	return nil, nil
+	if GetAllRobotAccountsFunc == nil {
+		return nil, nil
+	}
+	return GetAllRobotAccountsFunc(organization)
 }
 func (TestQuayClient) DeleteTag(organization string, repository string, tag string) (bool, error) {
 	return true, nil
