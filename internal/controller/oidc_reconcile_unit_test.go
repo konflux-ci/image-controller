@@ -1121,6 +1121,38 @@ func TestCleanupFederatedRobotsSharedRepository(t *testing.T) {
 		assertRepositoryRobotsDeleted(t, deleted, removed)
 	})
 
+	t.Run("unlinks the application robot when the other object is not provisioned", func(t *testing.T) {
+		quay.ResetTestQuayClient()
+		var deleted, removed []string
+		quay.DeleteRobotAccountFunc = func(organization, robotName string) (bool, error) {
+			deleted = append(deleted, robotName)
+			return true, nil
+		}
+		quay.RemovePermissionsForRepositoryFromAccountFunc = func(organization, imageRepository, accountName string, isRobot bool) error {
+			removed = append(removed, accountName)
+			return nil
+		}
+		ir := newRepo("one", "comp-a")
+		other := newRepo("two", "comp-b")
+		other.Finalizers = nil
+		quayFederatedGrants(pushRobot, pullRobot, appRobot)
+		r := oidcTestReconcilerWithClient(settings, oidcFakeClient(t, ir, other))
+		if err := r.cleanupFederatedRobots(context.Background(), ir); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{pushRobot, pullRobot} {
+			if !slices.Contains(deleted, want) {
+				t.Fatalf("deleted %v missing %s", deleted, want)
+			}
+		}
+		if slices.Contains(deleted, appRobot) {
+			t.Fatalf("application robot account was deleted: %v", deleted)
+		}
+		if !slices.Contains(removed, appRobot) {
+			t.Fatalf("removed %v missing application robot %s", removed, appRobot)
+		}
+	})
+
 	t.Run("deletes repository robots when the other object is deleting", func(t *testing.T) {
 		quay.ResetTestQuayClient()
 		var deleted, removed []string

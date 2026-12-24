@@ -134,6 +134,14 @@ func patchImageRepositoryLabels(f *framework.Framework, name, namespace string, 
 	return last
 }
 
+func expectRepositoryPermissionAbsent(repoPath, robotShort string) {
+	Eventually(func(g Gomega) {
+		_, err := getRobotRepositoryRole(repoPath, robotShort)
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(err.Error()).To(ContainSubstring("status 404"))
+	}, 2*time.Minute, 10*time.Second).Should(Succeed())
+}
+
 func expectRepositoryRole(repoPath, robotShort, wantRole string) {
 	Eventually(func(g Gomega) {
 		role, err := getRobotRepositoryRole(repoPath, robotShort)

@@ -109,8 +109,10 @@ Reconcile inputs
 	                          only.
 	Sibling                   Another ImageRepository in the same namespace whose
 	                          Quay path is the same. Its build subject is added
-	                          to the shared push and pull robots only after that
-	                          sibling has a finalizer and is not being deleted.
+	                          to the shared push and pull robots, and its
+	                          application label keeps the application pull grant,
+	                          only after that sibling has a finalizer and is not
+	                          being deleted.
 	Shared path               Another provisioned ImageRepository on this image
 	                          path that is not being deleted. Deleting one
 	                          repository rewrites a repository robot from the
@@ -647,10 +649,13 @@ func (r *ImageRepositoryReconciler) federationScopes(ctx context.Context, imageR
 		}
 		otherName, otherURL := r.getQuayImageNameAndURL(other, isOldGroup)
 		samePath := otherURL == imageURL || otherName == imageName
-		if samePath && federatedSiblingReady(other, isOldGroup) {
+		readyPath := samePath && federatedSiblingReady(other, isOldGroup)
+		if readyPath {
 			scopes.sharedPath = true
 		}
-		recordFederationScope(&scopes, other, otherName, samePath)
+		// An unprovisioned or deleting sibling still records its application so
+		// the account is not deleted, but it does not keep this path's read grant.
+		recordFederationScope(&scopes, other, otherName, readyPath)
 	}
 
 	list := &irv1alpha1.ImageRepositoryList{}
@@ -675,7 +680,9 @@ func (r *ImageRepositoryReconciler) federationScopes(ctx context.Context, imageR
 }
 
 // recordFederationScope adds one repository's image path and application label.
-// samePath means the repository uses the Quay path being reconciled.
+// samePath means a provisioned, non-deleting repository on the Quay path being
+// reconciled still carries this application label. The image path and the
+// application scope are recorded either way.
 func recordFederationScope(scopes *federationScopes, imageRepository *irv1alpha1.ImageRepository, imageName string, samePath bool) {
 	if imageName != "" {
 		scopes.namespaceImageScopes[oidcScopeHash(imageName)] = struct{}{}

@@ -201,7 +201,7 @@ var _ = framework.ImageControllerSuiteDescribe("OIDC federation", Label("image-c
 			err = f.AsKubeAdmin.CommonController.DeleteImageRepositoryCR(imageRepositoryName, testNamespace)
 			Expect(err).ShouldNot(HaveOccurred())
 
-			robots := []string{federatedPushA, federatedPullA, federatedPushB, federatedPullB, appPullA, appPullB, legacyPullRobot, legacyPushRobot}
+			robots := []string{federatedPushA, federatedPullA, federatedPushB, federatedPullB, legacyPullRobot, legacyPushRobot}
 			for _, robot := range robots {
 				Eventually(func() bool {
 					exists, checkErr := buildutils.DoesRobotAccountExistInQuay(robot)
@@ -211,6 +211,12 @@ var _ = framework.ImageControllerSuiteDescribe("OIDC federation", Label("image-c
 					}
 					return exists
 				}, 2*time.Minute, 10*time.Second).Should(BeFalse(), "robot %s should be deleted", robot)
+			}
+			for _, robot := range []string{appPullA, appPullB} {
+				exists, checkErr := buildutils.DoesRobotAccountExistInQuay(robot)
+				Expect(checkErr).NotTo(HaveOccurred())
+				Expect(exists).To(BeTrue(), "application pull robot %s should remain after the repository permission is removed", robot)
+				expectRepositoryPermissionAbsent(imageRepoName, robot)
 			}
 
 			Eventually(func() error {
