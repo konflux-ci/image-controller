@@ -105,7 +105,7 @@ type ImageRepositoryReconciler struct {
 	QuayImageDefaultVisibility string
 
 	// OIDC is shared by the old and new API group reconcilers.
-	// Nil means no federation and long-lived secrets stay enabled.
+	// Nil means federation is not configured.
 	OIDC *OIDCSettings
 
 	// IsOldGroup indicates if this reconciler instance is for the old API group
@@ -605,13 +605,13 @@ func (r *ImageRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if r.IsOldGroup {
 			componentSaName = getComponentSaName(imageRepository.Labels[ComponentNameLabelNameOldModel])
 		}
-		if err := r.linkSecretToServiceAccount(ctx, componentSaName, pushSecretName, imageRepository.Namespace); err != nil {
+		if err := r.linkSecretToServiceAccount(ctx, componentSaName, pushSecretName, imageRepository.Namespace, false, false); err != nil {
 			log.Error(err, "failed to link push secret to component service account", "SaName", componentSaName, "SecretName", pushSecretName, l.Action, l.ActionUpdate)
 			return ctrl.Result{}, err
 		}
 
 		// link namespace pull secret to component SA
-		if err := r.linkSecretToServiceAccount(ctx, componentSaName, namespacePullSecretName, imageRepository.Namespace); err != nil {
+		if err := r.linkSecretToServiceAccount(ctx, componentSaName, namespacePullSecretName, imageRepository.Namespace, false, false); err != nil {
 			log.Error(err, "failed to link namespace pull secret to component service account", "SaName", componentSaName, "SecretName", namespacePullSecretName, l.Action, l.ActionUpdate)
 			return ctrl.Result{}, err
 		}
@@ -979,8 +979,8 @@ func (r *ImageRepositoryReconciler) ProvisionImageRepository(ctx context.Context
 	status.Image.Visibility = imageRepository.Spec.Image.Visibility
 	status.Credentials.GenerationTimestamp = &metav1.Time{Time: time.Now()}
 	status.Credentials.PushRobotAccountName = pushCredentialsInfo.RobotAccountName
-	status.Credentials.PullRobotAccountName = pullCredentialsInfo.RobotAccountName
 	status.Credentials.PushSecretName = pushCredentialsInfo.SecretName
+	status.Credentials.PullRobotAccountName = pullCredentialsInfo.RobotAccountName
 	status.Credentials.PullSecretName = pullCredentialsInfo.SecretName
 	status.Notifications = notificationStatus
 

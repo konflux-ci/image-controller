@@ -432,6 +432,7 @@ func TestReconcileOIDCFederation(t *testing.T) {
 		other := newIR(nil)
 		other.Name = "ir-other"
 		other.Labels[ApplicationNameLabelName] = "other-app"
+		other.Finalizers = []string{ImageRepositoryFinalizer}
 		r := oidcTestReconcilerWithClient(settings, oidcFakeClient(t, ir, other))
 		if err := r.reconcileOIDCFederation(context.Background(), ir); err != nil {
 			t.Fatal(err)

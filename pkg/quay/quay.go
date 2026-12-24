@@ -868,10 +868,7 @@ func (c *QuayClient) GetAllRepositories(organization string) ([]Repository, erro
 	return repositories, nil
 }
 
-// GetAllRobotAccounts returns all robot accounts of the organization.
-// The response includes long-lived robot tokens. Decode errors omit the body
-// so a failed response is not written into a log. The image controller does
-// not call this during reconciliation.
+// GetAllRobotAccounts returns all robot accounts of the DEFAULT_QUAY_ORG organization (used in e2e-tests)
 func (c *QuayClient) GetAllRobotAccounts(organization string) ([]RobotAccount, error) {
 	url := fmt.Sprintf("%s/organization/%s/robots", c.url, organization)
 
@@ -888,8 +885,8 @@ func (c *QuayClient) GetAllRobotAccounts(organization string) ([]RobotAccount, e
 		Robots []RobotAccount
 	}
 	var response Response
-	if err := json.Unmarshal(resp.body, &response); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal robot account list")
+	if err := resp.GetJson(&response); err != nil {
+		return nil, err
 	}
 	return response.Robots, nil
 }
