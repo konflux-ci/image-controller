@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/devfile/library/v2 v2.2.1-0.20230418160146-e75481b7eebd
 	github.com/konflux-ci/application-api v0.0.0-20261203143105-e55fcb8b5b78
-	github.com/konflux-ci/build-service/e2e-tests v0.0.0-20261209133303-aaec99cbd793
+	github.com/konflux-ci/build-service/e2e-tests v0.0.0-20261223171445-ae53946bdfd4
 	github.com/konflux-ci/e2e-tests v0.0.0-20261217093020-abda3ba96d61
 	github.com/onsi/ginkgo/v2 v2.28.3
 	github.com/onsi/gomega v1.40.0
@@ -70,6 +70,7 @@ require (
 	github.com/go-task/slim-sprig/v3 v3.0.0 // indirect
 	github.com/gobwas/glob v0.2.3 // indirect
 	github.com/gofri/go-github-ratelimit v1.0.3-0.20230428184158-a500e14de53f // indirect
+	github.com/gofri/go-github-ratelimit/v2 v2.0.2 // indirect
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/google/cel-go v0.30.0 // indirect
